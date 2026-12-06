@@ -1,23 +1,16 @@
-<p align="center">
-  <img src="nextjs-app/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png" width="84" alt="Pacer app icon">
-</p>
+![Pacer app icon](./nextjs-app/android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png)
 
-<h1 align="center">Pacer</h1>
+# Pacer
 
-<p align="center">A personal workspace for planning projects, scheduling tasks, and tracking time spent.</p>
+A personal workspace for planning projects, scheduling tasks, and tracking time spent.
 
-<p align="center">
-  <a href="README.md">简体中文</a> ·
-  <a href="https://github.com/yunchuan03/Pacer/releases/latest">Download Android APK</a> ·
-  <a href="#getting-started">Getting started</a>
-</p>
+[简体中文](./README.md) · [Download Android APK](https://github.com/yunchuan03/Pacer/releases/latest) · [Getting started](#getting-started)
 
 ## Screenshots
 
-<p align="center">
-  <img src="docs/images/android-today.webp" width="330" alt="Daily schedule showing the focus timer, session and task actions, and a session finished early">
-  <img src="docs/images/android-project.webp" width="330" alt="Project detail showing phases, task progress, and scheduled work">
-</p>
+| Daily schedule | Project detail |
+| :---: | :---: |
+| ![Daily schedule showing the focus timer, session and task actions, and a session finished early](./docs/images/android-today.png) | ![Project detail showing phases, task progress, and scheduled work](./docs/images/android-project.png) |
 
 The Android screenshots show a sample portfolio redesign project.
 

@@ -1,23 +1,16 @@
-<p align="center">
-  <img src="nextjs-app/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png" width="84" alt="Pacer 应用图标">
-</p>
+![Pacer 应用图标](./nextjs-app/android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png)
 
-<h1 align="center">Pacer · 步调</h1>
+# Pacer · 步调
 
-<p align="center">用于规划项目、安排日程和记录实际投入的个人工作台。</p>
+用于规划项目、安排日程和记录实际投入的个人工作台。
 
-<p align="center">
-  <a href="README.en.md">English</a> ·
-  <a href="https://github.com/yunchuan03/Pacer/releases/latest">下载 Android APK</a> ·
-  <a href="#快速开始">快速开始</a>
-</p>
+[English](./README.en.md) · [下载 Android APK](https://github.com/yunchuan03/Pacer/releases/latest) · [快速开始](#快速开始)
 
 ## 产品预览
 
-<p align="center">
-  <img src="docs/images/android-today.webp" width="330" alt="日程页面显示专注计时、结束本段与完成任务，以及提前完成记录">
-  <img src="docs/images/android-project.webp" width="330" alt="项目页面显示阶段、任务进度和关联日程">
-</p>
+| 今日日程 | 项目推进 |
+| :---: | :---: |
+| ![日程页面显示专注计时、结束本段与完成任务，以及提前完成记录](./docs/images/android-today.png) | ![项目页面显示阶段、任务进度和关联日程](./docs/images/android-project.png) |
 
 截图来自 Android 工作台，使用示例项目「个人作品集改版」。
 
