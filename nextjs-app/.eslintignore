@@ -1,0 +1,5 @@
+.next/
+android/
+capacitor-web/
+.codex-temp/
+node_modules/

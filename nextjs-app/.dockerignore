@@ -1,0 +1,8 @@
+.env*
+.next/
+node_modules/
+android/
+capacitor-web/
+capacitor-local/
+.codex-temp/
+*.log

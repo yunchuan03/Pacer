@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="PathWise 应用图标（maskable）">
+  <!-- 外围满铺宣纸底，主体收敛于中心 80% safe zone（约 51–461） -->
+  <rect width="512" height="512" fill="#FCFBF8"/>
+  <!-- 纸面辅助色圆形衬底，位于 safe zone 内 -->
+  <circle cx="256" cy="256" r="176" fill="#F5F3EE"/>
+  <!-- 细墨圆环 -->
+  <circle cx="256" cy="256" r="176" fill="none" stroke="#23211E" stroke-width="8"/>
+  <!-- 几何路径意象：拾级而上的节律折线（中心区域） -->
+  <path d="M156 336 H216 V276 H276 V216 H336 V176" fill="none" stroke="#23211E" stroke-width="14" stroke-linecap="square" stroke-linejoin="miter"/>
+  <!-- 起点墨点 -->
+  <circle cx="156" cy="336" r="12" fill="#23211E"/>
+  <!-- 克制的朱砂印点 -->
+  <rect x="312" y="312" width="44" height="44" fill="#B83B2B"/>
+  <rect x="324" y="324" width="20" height="20" fill="#FCFBF8"/>
+</svg>

@@ -1,0 +1,85 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --paper: #FCFBF8;
+    --paper-muted: #F5F3EE;
+    --ink: #23211E;
+    --ink-body: #4B4843;
+    --ink-muted: #858078;
+    --rule: #E3DFD7;
+
+    --seal: #B83B2B;
+    --seal-soft: #F9ECEA;
+    --moss: #4E6E52;
+    --moss-soft: #EEF3EE;
+    --ochre: #9A6B2F;
+    --ochre-soft: #FAF3E8;
+    --slate-ink: #3D5A6C;
+    --slate-ink-soft: #EDF2F5;
+  }
+
+  html {
+    background-color: var(--paper);
+    color: var(--ink-body);
+  }
+
+  body {
+    @apply font-sans bg-paper text-ink-body antialiased m-0;
+  }
+
+  :where(a, button, input, select, textarea, [tabindex]):focus-visible {
+    outline: 2px solid var(--ink);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+@layer components {
+  /* 过渡期保留仍在 live 中引用的 3 个基础类，待页面迁移后统一收口 */
+  .project-list {
+    @apply list-none p-0 m-0;
+  }
+
+  .progress-bar {
+    @apply w-full h-1 bg-rule rounded-full overflow-hidden;
+  }
+
+  .progress-bar-fill {
+    @apply h-full rounded-full bg-ink;
+  }
+}
+
+/* KaTeX（AI 对话里的 LaTeX 公式）：跟随纸面墨色，避免撑破气泡 */
+.katex {
+  color: inherit;
+  font-size: 1.02em;
+}
+
+.katex-display {
+  margin: 0.35em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 2px;
+}
+
+.katex-display > .katex {
+  white-space: normal;
+}
+
+/* 公式里的红色报错文本使用克制的印章红 */
+.katex .katex-error {
+  color: var(--seal);
+}

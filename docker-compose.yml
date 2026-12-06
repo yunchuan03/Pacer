@@ -1,0 +1,35 @@
+services:
+  backend:
+    build:
+      context: ./backend
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - ./backend/data:/app/data
+    environment:
+      AITASK_DATABASE_URL: ${AITASK_DATABASE_URL:-sqlite:////app/data/ai_task_management.db}
+      AITASK_ACCESS_PASSCODE: ${AITASK_ACCESS_PASSCODE:-}
+      AITASK_CORS_ORIGINS:
+      AITASK_DB_POOL_SIZE:
+      AITASK_DB_MAX_OVERFLOW:
+      AITASK_DB_POOL_TIMEOUT:
+      AITASK_AI_PROVIDER:
+      AITASK_OPENAI_API_KEY:
+      AITASK_OPENAI_API_BASE_URL:
+      AITASK_OPENAI_MODEL:
+      AITASK_OPENAI_MAX_TOKENS:
+      AITASK_OPENAI_TEMPERATURE:
+      AITASK_AI_REQUEST_TIMEOUT:
+
+  frontend:
+    build:
+      context: ./nextjs-app
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      BACKEND_INTERNAL_URL: http://backend:8000
+      AITASK_ACCESS_PASSCODE: ${AITASK_ACCESS_PASSCODE:-}
+    depends_on:
+      - backend

@@ -1,0 +1,12 @@
+{
+  "name": "aitask-workspace",
+  "private": true,
+  "description": "Root workspace wrapper for AI Task Management Assistant (frontend lives in ./nextjs-app)",
+  "scripts": {
+    "dev": "npm --prefix nextjs-app run dev",
+    "build": "npm --prefix nextjs-app run build",
+    "start": "npm --prefix nextjs-app run start",
+    "lint": "npm --prefix nextjs-app run lint",
+    "test": "npm --prefix nextjs-app test"
+  }
+}

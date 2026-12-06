@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="192" viewBox="0 0 512 512" role="img" aria-label="PathWise 应用图标">
+  <!-- Paper & Cadence · 宣纸底 -->
+  <rect width="512" height="512" fill="#FCFBF8"/>
+  <!-- 细墨框 -->
+  <rect x="40" y="40" width="432" height="432" fill="none" stroke="#23211E" stroke-width="10"/>
+  <!-- 纸面辅助色内衬 -->
+  <rect x="64" y="64" width="384" height="384" fill="#F5F3EE"/>
+  <!-- 几何路径意象：拾级而上的节律折线 -->
+  <path d="M112 368 H192 V288 H272 V208 H352 V144" fill="none" stroke="#23211E" stroke-width="16" stroke-linecap="square" stroke-linejoin="miter"/>
+  <!-- 起点墨点 -->
+  <circle cx="112" cy="368" r="14" fill="#23211E"/>
+  <!-- 克制的朱砂印点 -->
+  <rect x="330" y="330" width="52" height="52" fill="#B83B2B"/>
+  <rect x="344" y="344" width="24" height="24" fill="#FCFBF8"/>
+</svg>
