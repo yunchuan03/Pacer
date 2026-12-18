@@ -1,6 +1,6 @@
 {
-  "latest_version": "1.2.2",
-  "latest_version_code": 6,
-  "download_url": "https://github.com/yunchuan03/Pacer/releases/download/v1.2.2/pacer-android-1.2.2.apk",
-  "release_notes": "支持通过 GitHub 检查 Android 更新。日程支持结束本段、完成任务、续排下一段，以及记录超时和提前完成。"
+  "latest_version": "1.2.3",
+  "latest_version_code": 7,
+  "download_url": "https://github.com/yunchuan03/Pacer/releases/download/v1.2.3/pacer-android-1.2.3.apk",
+  "release_notes": "左滑灵感可编辑或删除。项目和灵感统一使用相连的炭灰色、砖红色按钮。AI 助手支持清空本机聊天记录，保留已保存的灵感和未发送的草稿。优化离线同步与删除冲突提示。"
 }
