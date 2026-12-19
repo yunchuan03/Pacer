@@ -1,5 +1,14 @@
 import { apiRequest, expectApiSuccess } from './http';
 
+export const getPlanningInputs = (fromDate) =>
+  apiRequest('/schedules/planning', { method: 'GET', params: { from_date: fromDate } });
+
+export const saveDayBudget = (date, budget) =>
+  apiRequest(`/schedules/capacity/${date}`, { method: 'PUT', body: JSON.stringify({ budget }) });
+
+export const fixPlannedBlocks = (plan) =>
+  apiRequest('/schedules/placements', { method: 'POST', body: JSON.stringify(plan) });
+
 export const getProjectEvents = async (projectId) =>
   apiRequest(`/schedules/project/${projectId}`, {
     method: 'GET',
@@ -18,12 +27,13 @@ export const getDailySchedule = async (scheduleDate) =>
     method: 'GET',
   });
 
-export const generateDailySchedule = async (scheduleDate, forceWorkday) =>
+export const generateDailySchedule = async (scheduleDate, forceWorkday, notBefore) =>
   apiRequest('/schedules/daily', {
     method: 'POST',
     params: {
       schedule_date: scheduleDate,
       force_workday: forceWorkday || undefined,
+      ...(notBefore ? { not_before: notBefore } : {}),
     },
   });
 
@@ -40,26 +50,14 @@ export const updateScheduleEvent = async (eventId, updates) =>
     body: JSON.stringify(updates),
   });
 
-export const deleteScheduleEvent = async (eventId) =>
+export const deleteScheduleEvent = async (eventId, onlyUnstarted = false) =>
   apiRequest(`/schedules/events/${eventId}`, {
     method: 'DELETE',
+    ...(onlyUnstarted ? { params: { only_unstarted: true } } : {}),
   });
 
-export const continueScheduleEvent = (eventId, notBefore) =>
-  apiRequest(`/schedules/events/${eventId}/continue`, {
-    method: 'POST',
-    body: JSON.stringify({ not_before: notBefore }),
-  });
-
-export const manageTaskTimer = async (taskId, action, sourceType = null, eventId = null) =>
-  apiRequest(`/schedules/tasks/${taskId}/timers`, {
-    method: 'POST',
-    params: {
-      action,
-      source_type: sourceType || undefined,
-      event_id: eventId || undefined,
-    },
-  });
+export const updateTaskProgress = (progress) =>
+  apiRequest('/schedules/progress', { method: 'POST', body: JSON.stringify(progress) });
 
 export const completeScheduleTask = async (taskId) =>
   apiRequest(`/schedules/tasks/${taskId}/complete`, {

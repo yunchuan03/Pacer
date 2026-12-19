@@ -1,4 +1,6 @@
-from sqlalchemy import or_, select
+from datetime import datetime
+
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -7,6 +9,7 @@ from app.models.inspiration import (
     FragmentOrganization,
     FragmentPage,
     FragmentQuery,
+    FragmentUpdate,
     InspirationFragment,
     OrganizeInboxResponse,
 )
@@ -72,18 +75,51 @@ def list_fragments(db: Session, user_id: int, request: FragmentQuery) -> Fragmen
     )
 
 
+class FragmentChangedError(ValueError):
+    pass
+
+
+def _change_fragment(
+    db: Session, user_id: int, fragment_id: int, statement, expected_updated_at: datetime | None,
+) -> InspirationFragment | None:
+    model = InspirationFragmentDB
+    owned = (model.id == fragment_id, model.user_id == user_id)
+    # Check the displayed version in the write itself, including on SQLite.
+    statement = statement.where(*owned)
+    if expected_updated_at is not None:
+        statement = statement.where(model.updated_at == expected_updated_at)
+    fragment = db.scalar(statement.returning(model).execution_options(populate_existing=True))
+    if fragment is None:
+        if expected_updated_at is not None and db.scalar(select(model.id).where(*owned)) is not None:
+            raise FragmentChangedError("这条灵感已在其他地方修改。请取消后查看最新内容，再试一次。")
+        return None
+    result = InspirationFragment.model_validate(fragment)
+    db.commit()
+    return result
+
+
+def update_fragment(
+    db: Session, user_id: int, fragment_id: int, changes: FragmentUpdate,
+    expected_updated_at: datetime | None = None,
+) -> InspirationFragment | None:
+    values = changes.model_dump(exclude_unset=True)
+    if changes.tags is not None:
+        values["tags"] = list(dict.fromkeys(changes.tags))
+    statement = update(InspirationFragmentDB).values(**values)
+    return _change_fragment(db, user_id, fragment_id, statement, expected_updated_at)
+
+
 def organize_fragment(
     db: Session, user_id: int, fragment_id: int, organization: FragmentOrganization
 ) -> InspirationFragment | None:
-    model = InspirationFragmentDB
-    fragment = db.scalar(select(model).where(model.id == fragment_id, model.user_id == user_id))
-    if fragment is None:
-        return None
-    fragment.summary = organization.summary
-    fragment.tags = list(dict.fromkeys(organization.tags))
-    db.commit()
-    db.refresh(fragment)
-    return InspirationFragment.model_validate(fragment)
+    changes = FragmentUpdate(summary=organization.summary, tags=organization.tags)
+    return update_fragment(db, user_id, fragment_id, changes)
+
+
+def delete_fragment(
+    db: Session, user_id: int, fragment_id: int, expected_updated_at: datetime | None = None,
+) -> bool:
+    return _change_fragment(db, user_id, fragment_id, delete(InspirationFragmentDB), expected_updated_at) is not None
 
 
 def _list_inbox_fragments(db: Session, user_id: int, limit: int) -> list[InspirationFragment]:

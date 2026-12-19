@@ -1,52 +1,44 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useState } from 'react';
 
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 
 import {
-  buildCustomEventInitialTimeRange,
+  buildDateWithTime,
   toTimeInputValue,
 } from '../utils/scheduleEventUtils';
+import { findConflict, findOpenSlot } from '../utils/scheduleSlots';
 
 export default function TemporaryEventComposer({
   periodLabel,
-  periodEvents,
+  allEvents = [],
+  preference,
   targetDate,
   onCancel,
   onCreate,
 }) {
-  const { start, end } = useMemo(
-    () => buildCustomEventInitialTimeRange(periodEvents, periodLabel, targetDate),
-    [periodEvents, periodLabel, targetDate]
-  );
-
+  const [slot] = useState(() =>
+    findOpenSlot({ date: targetDate, events: allEvents, period: periodLabel, preference }));
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
-  const [startTime, setStartTime] = useState(toTimeInputValue(start));
-  const [endTime, setEndTime] = useState(toTimeInputValue(end));
+  const [startTime, setStartTime] = useState(toTimeInputValue(slot?.start));
+  const [endTime, setEndTime] = useState(toTimeInputValue(slot?.end));
 
-  useEffect(() => {
-    setTitle('');
-    setDescription('');
-    setStartTime(toTimeInputValue(start));
-    setEndTime(toTimeInputValue(end));
-  }, [start, end, periodLabel]);
+  const [saving, setSaving] = useState(false);
+  const conflict = findConflict(allEvents, buildDateWithTime(targetDate, startTime), buildDateWithTime(targetDate, endTime));
+  const error = startTime && endTime && endTime <= startTime ? '结束时间须晚于开始时间。'
+    : conflict ? `与「${conflict.title}」时间冲突，请选择其他时间。` : '';
 
   const handleSubmit = async (submitEvent) => {
     submitEvent.preventDefault();
-    const wasCreated = await onCreate({
-      title,
-      description,
-      startTime,
-      endTime,
-      periodLabel,
-    });
-
-    if (wasCreated) {
-      setTitle('');
-      setDescription('');
+    if (error || saving || !title.trim()) return;
+    setSaving(true);
+    try {
+      await onCreate({ title, description, startTime, endTime, periodLabel });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -60,6 +52,8 @@ export default function TemporaryEventComposer({
           value={title}
           onChange={(event) => setTitle(event.target.value)}
           placeholder="临时事项"
+          aria-label="临时事项"
+          maxLength={255}
           variant="underline"
           required
         />
@@ -85,7 +79,7 @@ export default function TemporaryEventComposer({
           <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
             取消
           </Button>
-          <Button type="submit" variant="primary" size="sm">
+          <Button type="submit" variant="primary" size="sm" disabled={saving || !title.trim() || Boolean(error)}>
             保存
           </Button>
         </div>
@@ -94,8 +88,11 @@ export default function TemporaryEventComposer({
         value={description}
         onChange={(event) => setDescription(event.target.value)}
         placeholder="备注（可选）"
+        aria-label="备注（可选）"
         variant="underline"
       />
+      {error ? <p role="alert" className="text-sm text-seal">{error}</p> : null}
+      {!slot && !startTime ? <p className="text-xs text-ink-body">该时段没有剩余的 30 分钟空档，可手动指定时间。</p> : null}
     </form>
   );
 }

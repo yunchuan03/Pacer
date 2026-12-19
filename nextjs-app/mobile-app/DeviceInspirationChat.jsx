@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { FiTrash2 } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
+import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Textarea } from '@/components/ui/input';
 import { InlineNotice } from '@/components/ui/InlineNotice';
 import usePersistedDraft from '@/hooks/usePersistedDraft';
-import { aiDraftKeys, compactConversationSnapshot, readAiJson, writeAiJson } from '@/utils/aiDraftStore';
+import { aiDraftKeys, clearAiJson, compactConversationSnapshot, readAiJson, writeAiJson } from '@/utils/aiDraftStore';
 import { ORGANIZE_RECENT_PROMPT, organizeRecentInspirations, runInspirationAssistant } from './deviceInspirationAssistant';
 import { DeviceModel } from './deviceModel';
 import Link from './navigation';
@@ -19,12 +21,16 @@ export default function DeviceInspirationChat({ active }) {
   const [messages, setMessages] = useState(() => readAiJson(HISTORY_KEY)?.messages ?? []);
   const { value, setValue, clear } = usePersistedDraft(aiDraftKeys.ideaTriageDraft(1), { syncCloud: false });
   const [busy, setBusy] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState('');
   const sending = useRef(false);
   const scrollbox = useRef(null);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active) {
+      setConfirmClear(false);
+      return;
+    }
     let mounted = true;
     setConfigured(null);
     DeviceModel.read().then(({ hasKey }) => {
@@ -44,6 +50,17 @@ export default function DeviceInspirationChat({ active }) {
     setMessages(snapshot.messages);
     writeAiJson(HISTORY_KEY, snapshot);
     return snapshot.messages;
+  }
+
+  function clearHistory() {
+    if (sending.current) return;
+    setConfirmClear(false);
+    if (!clearAiJson(HISTORY_KEY)) {
+      setError('无法清空本机聊天记录，请重试。');
+      return;
+    }
+    setMessages([]);
+    setError('');
   }
 
   async function send(text, { organizeRecent = false } = {}) {
@@ -69,8 +86,11 @@ export default function DeviceInspirationChat({ active }) {
 
   return (
     <section className="flex min-h-0 flex-1 flex-col gap-2" aria-label="AI 整理">
-      <div className="flex flex-wrap items-center justify-between gap-x-3 border-b border-rule pb-1">
-        <span className="text-sm font-medium text-ink">整理灵感</span>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-rule pb-1">
+        <Button type="button" variant="ghost" size="sm" className="min-h-11 px-2 text-ink-muted"
+          disabled={busy || !messages.length} onClick={() => setConfirmClear(true)}>
+          <FiTrash2 aria-hidden="true" />清空聊天记录
+        </Button>
         {configured ? (
           <Button type="button" variant="secondary" className="min-h-11" disabled={busy}
             onClick={() => void send(ORGANIZE_RECENT_PROMPT, { organizeRecent: true })}>
@@ -78,6 +98,18 @@ export default function DeviceInspirationChat({ active }) {
           </Button>
         ) : null}
       </div>
+      {active && confirmClear ? (
+        <ConfirmDialog
+          modal
+          title="清空聊天记录？"
+          description="将删除这台手机上的助手对话，无法撤销。已保存的灵感和未发送的草稿会保留。"
+          tone="danger"
+          confirmLabel="确认清空"
+          confirmDisabled={busy}
+          onConfirm={clearHistory}
+          onCancel={() => setConfirmClear(false)}
+        />
+      ) : null}
       {configured === false ? (
         <div className="space-y-2 rounded-xl border border-rule bg-paper-muted/40 p-4">
           <p className="text-sm text-ink">先填写模型 API 地址、模型 ID 和 API Key，就可以在手机上使用 AI 整理。</p>

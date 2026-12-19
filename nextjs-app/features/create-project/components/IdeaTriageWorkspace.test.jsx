@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { usePiAgent } from '@/hooks/usePiAgent';
 import { createScheduleEvent } from '@/services/scheduleApi';
@@ -11,6 +11,10 @@ vi.mock('@/hooks/usePiAgent', () => ({
 
 vi.mock('@/services/scheduleApi', () => ({
   createScheduleEvent: vi.fn(),
+  getDailySchedule: vi.fn().mockResolvedValue({ data: [
+    { id: 1, title: '评审', status: 'pending', start_time: '2026-12-16T14:00:00', end_time: '2026-12-16T15:30:00' },
+  ] }),
+  getDayPreference: vi.fn().mockResolvedValue({ data: null }),
 }));
 
 vi.mock('next/navigation', () => ({
@@ -87,6 +91,7 @@ const createClarifierAgentState = () => ({
 });
 
 describe('CreateProjectForm + IdeaTriageWorkspace', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     vi.clearAllMocks();
     usePiAgent.mockImplementation(({ profileId }) =>
@@ -96,6 +101,7 @@ describe('CreateProjectForm + IdeaTriageWorkspace', () => {
   });
 
   it('adds a loose todo directly to today schedule and fills candidate project into unlocked GoalForm', async () => {
+    vi.setSystemTime(new Date('2026-12-16T14:15:00'));
     const onGeneratePlan = vi.fn();
 
     render(<CreateProjectForm onGeneratePlan={onGeneratePlan} loading={false} />);
@@ -110,6 +116,8 @@ describe('CreateProjectForm + IdeaTriageWorkspace', () => {
       expect(createScheduleEvent).toHaveBeenCalledWith(
         expect.objectContaining({
           title: '提交本月差旅报销单',
+          start_time: '2026-12-16T15:30:00',
+          end_time: '2026-12-16T16:00:00',
           source_type: 'custom',
           status: 'pending',
         })

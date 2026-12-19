@@ -236,6 +236,42 @@ def test_find_free_time_slots_uses_user_template_and_breaks(schedule_service: Sc
     )
 
 
+def test_generate_remaining_day_respects_clock_existing_load_and_canceled_items(schedule_service):
+    day = date(2026, 5, 5)
+    def at(hour, minute=0):
+        return datetime.combine(day, time(hour, minute))
+
+    pref = DayPreferences(
+        day_of_week=2, is_workday=True, max_daily_hours=2,
+        work_slots=[{"start_time": "09:00", "end_time": "16:00"}, {"start_time": "14:00", "end_time": "18:00"}],
+    )
+    schedule_service._build_preferences_map = Mock(return_value={2: pref})
+    schedule_service.habit_repo.get_habits_for_date.return_value = [
+        SimpleNamespace(id=3, name="晨读", description="", start_time=time(9), end_time=time(10)),
+    ]
+    existing = [
+        SimpleNamespace(source_id=4, source_type=SourceType.TASK, status=EventStatus.COMPLETED,
+                        start_time=at(10), end_time=at(11)),
+        SimpleNamespace(source_id=5, source_type=SourceType.SUBTASK, status=EventStatus.CANCELED,
+                        start_time=at(14), end_time=at(17)),
+    ]
+    schedule_service.event_repo.get_by_user_and_date_range.side_effect = [existing, []]
+    candidates = [
+        ScheduleCandidate(source_id=i, source_type="task", title=str(i), project_id=7, estimated_hours=hours)
+        for i, hours in [(1, 3), (2, 1)]
+    ]
+    schedule_service.task_repo.get_uncompleted_task_ids.return_value = {1, 2}
+    schedule_service._build_schedule_candidates = Mock(return_value=(candidates, {
+        "focus_project_id": 7, "scheduled_count": 0, "overflow_count": 0, "unscheduled": [],
+    }))
+    result = schedule_service.create_daily_schedule_for_user(1, day, not_before=at(14, 5))
+    [placed] = schedule_service.event_repo.create_multi.call_args.kwargs["events_in"]
+    assert (placed.start_time, placed.end_time) == (at(14, 5), at(15, 5))
+    assert result.scheduling_summary["focus_project_scheduled_hours"] == 1
+    assert result.scheduling_summary["overflow_count"] == 1
+    assert schedule_service._build_work_windows(day, pref) == [(at(9), at(18))]
+
+
 def test_schedule_candidates_marks_overflow(schedule_service: ScheduleService, test_user: UserDB):
     schedule_date = date(2026, 5, 5)
     candidate = ScheduleCandidate(
@@ -604,98 +640,16 @@ def test_force_workday_uses_default_capacity_on_rest_day(schedule_service: Sched
     assert float(effective_pref.max_daily_hours) == 8.0
 
 
-def test_manage_task_timer_start_and_stop(schedule_service: ScheduleService, test_user: UserDB):
-    schedule_date = date(2026, 5, 3)
-    event = SimpleNamespace(
-        id=910,
-        user_id=test_user.id,
-        source_id=12,
-        source_type=SourceType.TASK,
-        status=EventStatus.PENDING,
-        actual_start_time=None,
-        actual_end_time=None,
-        start_time=datetime.combine(schedule_date, time(9, 0)),
-        end_time=datetime.combine(schedule_date, time(10, 0)),
-    )
-    updated_start_event = SimpleNamespace(
-        **{
-            **event.__dict__,
-            "status": EventStatus.IN_PROGRESS,
-            "actual_start_time": datetime.combine(schedule_date, time(9, 5)),
-            "actual_end_time": None,
-        }
-    )
-    updated_stop_event = SimpleNamespace(
-        **{
-            **updated_start_event.__dict__,
-            "status": EventStatus.COMPLETED,
-            "actual_end_time": datetime.combine(schedule_date, time(9, 50)),
-        }
-    )
-    schedule_service.event_repo.get_latest_by_source.return_value = event
-    schedule_service.event_repo.update.side_effect = [updated_start_event, updated_stop_event]
-    task = SimpleNamespace(id=12, status=TaskStatus.PENDING, project=SimpleNamespace(user_id=test_user.id), subtasks=[])
-    schedule_service.task_repo.get.return_value = task
-
-    start_result = schedule_service.manage_task_timer(task_id=12, user_id=test_user.id, action="start")
-    assert task.status == TaskStatus.IN_PROGRESS
-    stop_result = schedule_service.manage_task_timer(task_id=12, user_id=test_user.id, action="stop")
-
-    assert start_result["event_status"] == EventStatus.IN_PROGRESS.value
-    assert stop_result["event_status"] == EventStatus.COMPLETED.value
-    assert stop_result["total_elapsed_minutes"] == 45
-    assert task.status == TaskStatus.COMPLETED
+@pytest.mark.parametrize("source_type", [SourceType.TASK, SourceType.HABIT, SourceType.CUSTOM])
+def test_completion_does_not_invent_measured_hours(schedule_service, source_type):
+    event = SimpleNamespace(status=EventStatus.PENDING, source_type=source_type)
+    assert schedule_service._status_updates(event, EventStatus.COMPLETED) == {"status": EventStatus.COMPLETED}
 
 
-def test_manage_habit_timer_start_and_stop(schedule_service: ScheduleService, test_user: UserDB):
-    schedule_date = date(2026, 5, 3)
-    event = SimpleNamespace(
-        id=911,
-        user_id=test_user.id,
-        source_id=21,
-        source_type=SourceType.HABIT,
-        status=EventStatus.PENDING,
-        actual_start_time=None,
-        actual_end_time=None,
-        start_time=datetime.combine(schedule_date, time(7, 0)),
-        end_time=datetime.combine(schedule_date, time(8, 0)),
-    )
-    updated_start_event = SimpleNamespace(
-        **{
-            **event.__dict__,
-            "status": EventStatus.IN_PROGRESS,
-            "actual_start_time": datetime.combine(schedule_date, time(7, 5)),
-            "actual_end_time": None,
-        }
-    )
-    updated_stop_event = SimpleNamespace(
-        **{
-            **updated_start_event.__dict__,
-            "status": EventStatus.COMPLETED,
-            "actual_end_time": datetime.combine(schedule_date, time(7, 45)),
-        }
-    )
-
-    schedule_service.event_repo.get_latest_by_source.side_effect = [event, event]
-    schedule_service.event_repo.update.side_effect = [updated_start_event, updated_stop_event]
-
-    start_result = schedule_service.manage_task_timer(
-        task_id=21,
-        user_id=test_user.id,
-        action="start",
-        source_type="habit",
-    )
-    stop_result = schedule_service.manage_task_timer(
-        task_id=21,
-        user_id=test_user.id,
-        action="stop",
-        source_type="habit",
-    )
-
-    assert start_result["event_status"] == EventStatus.IN_PROGRESS.value
-    assert stop_result["event_status"] == EventStatus.COMPLETED.value
-    assert stop_result["total_elapsed_minutes"] == 40
-    schedule_service.task_repo.update_task_status.assert_not_called()
+def test_completion_keeps_only_saved_seconds(schedule_service):
+    event = SimpleNamespace(status=EventStatus.IN_PROGRESS, work_log={"elapsed_seconds": 25, "resumed_at": "2020-01-01T00:00:00Z"})
+    updates = schedule_service._status_updates(event, EventStatus.COMPLETED)
+    assert updates["work_log"] == {"elapsed_seconds": 25, "resumed_at": None, "completion": "task"}
 
 
 def test_tiered_daily_schedule_consumes_focus_project_quota_first(
@@ -842,7 +796,7 @@ def test_generate_project_timeline_preloads_and_deducts_occupied_events(
     assert result.timeline[1].remaining_capacity_hours == 7.0
 
 
-def test_timer_and_update_event_share_state_machine_and_preserve_start_time(
+def test_direct_completion_and_undo_preserve_historical_timestamps(
     schedule_service: ScheduleService,
     test_user: UserDB,
 ):
@@ -870,18 +824,6 @@ def test_timer_and_update_event_share_state_machine_and_preserve_start_time(
     task = SimpleNamespace(id=12, status=TaskStatus.PENDING, project=SimpleNamespace(user_id=test_user.id), subtasks=[])
     schedule_service.task_repo.get.return_value = task
 
-    # 1. 指定 event_id 开始计时：不覆盖已有 actual_start_time，且清理过期 actual_end_time
-    start_res = schedule_service.manage_task_timer(
-        task_id=12,
-        user_id=test_user.id,
-        action="start",
-        event_id=920,
-    )
-    assert start_res["actual_start_time"] == first_start
-    assert start_res["actual_end_time"] is None
-    assert start_res["event_status"] == EventStatus.IN_PROGRESS.value
-
-    # 2. 通过 update_schedule_event 完成事件：自动补齐 actual_end_time 并同步 Task 状态
     from app.models.schedule import EventUpdate
 
     completed = schedule_service.update_schedule_event(
@@ -893,22 +835,12 @@ def test_timer_and_update_event_share_state_machine_and_preserve_start_time(
     assert completed.actual_end_time is not None
     assert task.status == TaskStatus.COMPLETED
 
-    # 3. 已完成事项调 pause 应抛 ValueError
-    with pytest.raises(ValueError, match="不支持暂停"):
-        schedule_service.manage_task_timer(
-            task_id=12,
-            user_id=test_user.id,
-            action="pause",
-            event_id=920,
-        )
-
-    # 4. 通过 update_schedule_event 重开为 pending：清理 actual_end_time 并同步 Task 状态
     reopened = schedule_service.update_schedule_event(
         event_id=920,
         event_update=EventUpdate(status=EventStatus.PENDING),
         user_id=test_user.id,
     )
-    assert reopened.actual_end_time is None
+    assert reopened.actual_end_time == datetime.combine(schedule_date, time(9, 30))
     assert task.status == TaskStatus.PENDING
 
 

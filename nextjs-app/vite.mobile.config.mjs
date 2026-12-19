@@ -1,11 +1,18 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
-import { defineConfig, transformWithEsbuild } from 'vite';
+import { defineConfig, loadEnv, transformWithEsbuild } from 'vite';
 
 const app = path.dirname(fileURLToPath(import.meta.url));
 const mobile = path.join(app, 'mobile-app');
 const defaultReleaseManifest = 'https://raw.githubusercontent.com/yunchuan03/Pacer/main/android-update.json';
+const sync = loadEnv('production', mobile, 'PACER_SUPABASE_');
+const projectUrl = sync.PACER_SUPABASE_URL?.trim() || '';
+const publicKey = sync.PACER_SUPABASE_PUBLISHABLE_KEY?.trim() || '';
+if ((projectUrl || publicKey) && (!/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/.test(projectUrl) ||
+    !/^sb_publishable_[\w-]+$/.test(publicKey))) {
+  throw new Error('手机预填配置仅接受 Supabase 项目 HTTPS 地址和 sb_publishable_ 公开密钥。');
+}
 
 export default defineConfig({
   root: mobile,
@@ -32,6 +39,8 @@ export default defineConfig({
     },
   },
   define: {
+    'import.meta.env.PACER_SUPABASE_URL': JSON.stringify(projectUrl),
+    'import.meta.env.PACER_SUPABASE_PUBLISHABLE_KEY': JSON.stringify(publicKey),
     'process.env.NEXT_PUBLIC_API_URL': '""',
     'process.env.NEXT_PUBLIC_APP_VERSION': JSON.stringify(process.env.NEXT_PUBLIC_APP_VERSION || ''),
     'process.env.NEXT_PUBLIC_APP_VERSION_CODE': JSON.stringify(process.env.NEXT_PUBLIC_APP_VERSION_CODE || ''),

@@ -5,16 +5,19 @@ import { addDays, differenceInCalendarDays, format } from 'date-fns';
 import { TaskLaunchActions } from '@/components/tasks/TaskLaunchLink';
 import { Button } from '@/components/ui/button';
 import { Input, Textarea } from '@/components/ui/input';
+import { getDailySchedule } from '@/services/scheduleApi';
+import { findConflict, findOpenSlot } from '@/features/schedule-planning/utils/scheduleSlots';
 import {
   buildDateWithTime,
   formatScheduleTime,
   getValidDate,
+  normalizeEvents,
   parseScheduleDateParam,
   toTimeInputValue,
 } from '@/features/schedule-planning/utils/scheduleEventUtils';
 import MobileEditorSheet from './MobileEditorSheet';
 
-export default function MobileEventEditorSheet({ event, currentDate, onClose, onSave }) {
+export default function MobileEventEditorSheet({ event, events = [], currentDate, onClose, onSave }) {
   const originalStart = getValidDate(event.start_time);
   const originalEnd = getValidDate(event.end_time);
   const originalDate = format(originalStart || currentDate, 'yyyy-MM-dd');
@@ -24,6 +27,9 @@ export default function MobileEventEditorSheet({ event, currentDate, onClose, on
     ? differenceInCalendarDays(originalEnd, originalStart)
     : 0;
   const [date, setDate] = useState(originalDate);
+  const [startValue, setStartValue] = useState(startTime);
+  const [endValue, setEndValue] = useState(endTime);
+  const [suggestion, setSuggestion] = useState(null);
 
   const handleSave = async (fields) => {
     const title = fields.get('title').trim();
@@ -38,6 +44,25 @@ export default function MobileEventEditorSheet({ event, currentDate, onClose, on
       ? originalEnd
       : buildDateWithTime(addDays(targetDate, endDayOffset), fields.get('end_time'));
     if (!start || !end || end <= start) throw new Error('结束时间须晚于开始时间。');
+
+    if (start !== originalStart || end !== originalEnd) {
+      let otherEvents = events;
+      if (date !== format(currentDate, 'yyyy-MM-dd')) {
+        const result = await getDailySchedule(date);
+        if (result.error) throw new Error(result.error);
+        otherEvents = normalizeEvents(result.data);
+      }
+      const conflict = findConflict(otherEvents, start, end, event.id);
+      if (conflict) {
+        if (!endDayOffset) {
+          const slot = findOpenSlot({
+            date: targetDate, events: otherEvents, minutes: (end - start) / 60000, after: start, exceptId: event.id,
+          });
+          if (slot && slot.end.getDate() === targetDate.getDate()) setSuggestion(slot);
+        }
+        throw new Error(`与「${conflict.title}」时间冲突，请调整时段。`);
+      }
+    }
 
     const updates = { title, description: fields.get('description').trim() };
     if (start !== originalStart) updates.start_time = formatScheduleTime(start);
@@ -67,7 +92,7 @@ export default function MobileEventEditorSheet({ event, currentDate, onClose, on
             type="date"
             variant="boxed"
             value={date}
-            onChange={(e) => setDate(e.target.value)}
+            onChange={(e) => { setDate(e.target.value); setSuggestion(null); }}
             required
             className="min-h-11"
           />
@@ -76,7 +101,7 @@ export default function MobileEventEditorSheet({ event, currentDate, onClose, on
           type="button"
           variant="secondary"
           className="min-h-11"
-          onClick={() => setDate(format(addDays(new Date(), 1), 'yyyy-MM-dd'))}
+          onClick={() => { setDate(format(addDays(new Date(), 1), 'yyyy-MM-dd')); setSuggestion(null); }}
         >
           改期到明天
         </Button>
@@ -84,13 +109,24 @@ export default function MobileEventEditorSheet({ event, currentDate, onClose, on
       <div className="grid grid-cols-2 gap-2">
         <label className="block min-w-0 space-y-1">
           <span>开始时间</span>
-          <Input name="start_time" type="time" variant="boxed" defaultValue={startTime} required className="min-h-11" />
+          <Input name="start_time" type="time" variant="boxed" value={startValue}
+            onChange={(e) => { setStartValue(e.target.value); setSuggestion(null); }} required className="min-h-11" />
         </label>
         <label className="block min-w-0 space-y-1">
           <span>{endDayOffset > 0 ? '结束时间（跨日）' : '结束时间'}</span>
-          <Input name="end_time" type="time" variant="boxed" defaultValue={endTime} required className="min-h-11" />
+          <Input name="end_time" type="time" variant="boxed" value={endValue}
+            onChange={(e) => { setEndValue(e.target.value); setSuggestion(null); }} required className="min-h-11" />
         </label>
       </div>
+      {suggestion ? (
+        <Button type="button" variant="secondary" className="min-h-12" onClick={() => {
+          setStartValue(toTimeInputValue(suggestion.start));
+          setEndValue(toTimeInputValue(suggestion.end));
+          setSuggestion(null);
+        }}>
+          改到 {toTimeInputValue(suggestion.start)}–{toTimeInputValue(suggestion.end)}
+        </Button>
+      ) : null}
     </MobileEditorSheet>
   );
 }

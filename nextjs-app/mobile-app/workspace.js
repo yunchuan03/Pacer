@@ -86,7 +86,10 @@ export async function transactWorkspace(operation, { write = false, trackChanges
 
 function queueChange(workspace, table, id, value, mutation) {
   const key = `${table}/${id}`;
-  workspace.pending[key] = { table, id, value, version: workspace.versions[key] ?? null, mutation };
+  // A pull may have seen a newer cloud row while this edit was still queued.
+  // Only an acknowledgement or an explicit conflict resolution can rebase it.
+  const version = workspace.pending[key] ? workspace.pending[key].version : workspace.versions[key] ?? null;
+  workspace.pending[key] = { table, id, value, version, mutation };
 }
 
 function recordWorkspaceRows(db, recordChange) {

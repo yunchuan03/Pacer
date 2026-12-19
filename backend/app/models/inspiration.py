@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from typing_extensions import Annotated
 
 
@@ -17,6 +17,20 @@ class FragmentCreate(BaseModel):
 class FragmentOrganization(BaseModel):
     summary: SummaryText
     tags: list[Tag] = Field(default_factory=list, max_length=8)
+
+
+class FragmentUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: FragmentText | None = None
+    summary: SummaryText | None = None
+    tags: list[Tag] | None = Field(default=None, max_length=8)
+
+    @model_validator(mode="after")
+    def validate_changes(self):
+        if not self.model_fields_set or any(getattr(self, key) is None for key in self.model_fields_set):
+            raise ValueError("请填写要修改的灵感内容、摘要或标签")
+        return self
 
 
 class FragmentQuery(BaseModel):

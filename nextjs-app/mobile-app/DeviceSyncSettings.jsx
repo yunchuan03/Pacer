@@ -106,11 +106,13 @@ function CloudBindingSettings({ connection, syncLabel, onBindingChange }) {
             <label className="block space-y-1 text-sm font-medium text-ink">
               <span>Supabase 项目地址</span>
               <Input name="projectUrl" type="url" variant="boxed" className="h-12" inputMode="url"
+                defaultValue={import.meta.env.PACER_SUPABASE_URL || ''}
                 autoCapitalize="none" spellCheck={false} required />
             </label>
             <label className="block space-y-1 text-sm font-medium text-ink">
               <span>Publishable Key</span>
               <Input name="publishableKey" variant="boxed" className="h-12" autoComplete="off"
+                defaultValue={import.meta.env.PACER_SUPABASE_PUBLISHABLE_KEY || ''}
                 autoCapitalize="none" spellCheck={false} required />
             </label>
             <label className="block space-y-1 text-sm font-medium text-ink">

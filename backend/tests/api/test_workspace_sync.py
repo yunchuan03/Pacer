@@ -1,13 +1,17 @@
-from datetime import datetime
+from datetime import datetime, time
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.db.models import Base, ProjectDB, UserDB
+from app.db.models import (
+    Base, HabitDB, ProjectDB, ProjectPhaseDB, SubtaskDB, TaskDB, UserDB, UserPreferencesV2DB,
+)
+from app.db.models.projectdb import TaskLaunchLinkDB
 from app.db.session import get_db
 from app.main import app
+from app.services.device_workspace import DeviceChange, synchronize_device_workspace
 
 
 def _create_test_client():
@@ -130,5 +134,105 @@ def test_sync_summary_revision_changes_when_data_mutates():
 
         rev3 = client.get("/sync/summary", headers=headers_u1).json()["revision"]
         assert rev3 != rev2
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_summary_detects_child_rows_preferences_and_changes_behind_the_latest_timestamp():
+    client, session_factory = _create_test_client()
+    db = session_factory()
+
+    def revision(user_id=1):
+        db.commit()
+        return client.get("/sync/summary", headers={"X-User-Id": str(user_id)}).json()["revision"]
+
+    try:
+        other = revision(2)
+        db.add(ProjectDB(id=1, user_id=1, name="项目"))
+        db.add(TaskDB(id=1, project_id=1, title="任务"))
+        db.add(TaskDB(id=2, project_id=1, title="另一时区", updated_at=datetime(2099, 1, 1)))
+        revisions = [revision()]
+        db.get(TaskDB, 1).title = "手机改名"
+        revisions.append(revision())
+        for row, field, value in [
+            (ProjectPhaseDB(project_id=1, title="阶段"), "title", "新阶段"),
+            (SubtaskDB(task_id=1, title="步骤"), "title", "新步骤"),
+            (TaskLaunchLinkDB(task_id=1, url="https://example.org"), "url", "https://example.com"),
+            (HabitDB(user_id=1, name="阅读", start_time=time(8), end_time=time(9), repeat_days=["Mon"]),
+             "repeat_days", ["Tue"]),
+            (UserPreferencesV2DB(user_id=1), "default_task_duration", 2),
+        ]:
+            db.add(row)
+            revisions.append(revision())
+            setattr(row, field, value)
+            revisions.append(revision())
+        assert len(set(revisions)) == len(revisions)
+        assert revision() == revisions[-1]
+        db.delete(row)
+        assert revision() != revisions[-1]
+        assert revision(2) == other
+    finally:
+        db.close()
+        app.dependency_overrides.clear()
+
+
+def test_device_sync_orders_habit_events_and_protects_changed_children():
+    _, session_factory = _create_test_client()
+    try:
+        with session_factory() as db:
+            created = synchronize_device_workspace(db, 1, [
+                DeviceChange(table="events", id=7, value={
+                    "title": "阅读", "source_type": "habit", "source_id": 6,
+                    "start_time": "2026-12-17T09:00:00", "end_time": "2026-12-17T10:00:00",
+                }),
+                DeviceChange(table="habits", id=6, value={
+                    "name": "阅读", "start_time": "09:00", "end_time": "10:00", "repeat_days": ["Thu"],
+                }),
+                DeviceChange(table="tasks", id=5, value={"project_id": 4, "title": "原任务"}),
+                DeviceChange(table="projects", id=4, value={"name": "原项目"}),
+            ])
+            assert created["conflicts"] == []
+            db.get(TaskDB, 5).title = "另一端编辑"
+            db.commit()
+            delete_project = DeviceChange(table="projects", id=4, version=created["records"]["projects"][0]["version"])
+            delete_task = DeviceChange(table="tasks", id=5, version=created["records"]["tasks"][0]["version"])
+            stale = synchronize_device_workspace(db, 1, [delete_project, delete_task])
+            assert stale["conflicts"] == ["tasks/5", "projects/4"]
+            assert stale["records"]["tasks"][0]["value"]["title"] == "另一端编辑"
+            delete_task.version = stale["records"]["tasks"][0]["version"]
+            confirmed = synchronize_device_workspace(db, 1, [delete_project, delete_task])
+            assert confirmed["accepted"] == ["tasks/5", "projects/4"]
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_device_sync_accepts_pre_upgrade_edits_and_detects_conflicting_progress():
+    import hashlib
+    import json
+
+    _, session_factory = _create_test_client()
+    try:
+        with session_factory() as db:
+            created = synchronize_device_workspace(db, 1, [
+                DeviceChange(table="projects", id=4, value={"name": "项目"}),
+                DeviceChange(table="tasks", id=5, value={"project_id": 4, "title": "任务", "estimated_hours": 3}),
+                DeviceChange(table="subtasks", id=6, value={"task_id": 5, "title": "子任务"}),
+            ])
+            edits = []
+            for table in ("tasks", "subtasks"):
+                old = dict(created["records"][table][0]["value"])
+                old.pop("remaining_minutes")
+                old.pop("defer_until")
+                version = hashlib.sha256(json.dumps(old, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                edits.append(DeviceChange(table=table, id=old["id"], version=version, value={
+                    "remaining_minutes": 35, "defer_until": "2026-12-24T10:30:00",
+                }))
+            saved = synchronize_device_workspace(db, 1, edits)
+            assert not saved["conflicts"]
+            assert saved["records"]["tasks"][0]["value"]["estimated_hours"] == 3
+            assert saved["records"]["subtasks"][0]["value"]["remaining_minutes"] == 35
+            assert saved["records"]["subtasks"][0]["value"]["defer_until"] == "2026-12-24T10:30:00"
+            edits[1].value["remaining_minutes"] = 20
+            assert synchronize_device_workspace(db, 1, edits)["conflicts"] == ["subtasks/6"]
     finally:
         app.dependency_overrides.clear()

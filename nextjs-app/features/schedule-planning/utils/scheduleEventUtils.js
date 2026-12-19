@@ -1,10 +1,6 @@
 import { format } from 'date-fns';
 
-import {
-  DEFAULT_EVENT_DURATION_MS,
-  MIN_EVENT_DURATION_MS,
-  PERIOD_START_HOURS,
-} from '../constants';
+import { DEFAULT_EVENT_DURATION_MS } from '../constants';
 
 export const getDayOfWeek = (targetDate) => {
   const dayOfWeek = targetDate.getDay();
@@ -96,18 +92,6 @@ export const getSourceTypeLabel = (event) => {
   return '临时事项';
 };
 
-export const getTimerActionTarget = (event) => event?.source_id || null;
-
-export const getNextTimerTransition = (event) => {
-  if (isCompletedEvent(event)) {
-    return { action: 'restart', nextStatus: 'in_progress' };
-  }
-  if (isInProgressEvent(event)) {
-    return { action: 'stop', nextStatus: 'completed' };
-  }
-  return { action: 'start', nextStatus: 'in_progress' };
-};
-
 export const getSchedulingStatusLabel = (event) => {
   switch (String(event?.scheduling_status || '').toLowerCase()) {
     case 'scheduled':
@@ -168,7 +152,7 @@ const formatElapsedDuration = (minutes) => {
 };
 
 /**
- * 提取事件实际计时展示文本（开始时间、结束时间与耗时）
+ * 提取事件历史工时展示文本（开始时间、结束时间与耗时）
  * @param {object} event
  * @returns {{ startLabel: string | null, endLabel: string | null, durationLabel: string | null } | null}
  */
@@ -206,20 +190,6 @@ export const getPeriodLabel = (event) => {
   return '晚上';
 };
 
-export const getDefaultPeriod = (targetDate) => {
-  const now = new Date();
-  const isSameYear = now.getFullYear() === targetDate.getFullYear();
-  const isSameMonth = now.getMonth() === targetDate.getMonth();
-  const isSameDate = now.getDate() === targetDate.getDate();
-
-  if (!isSameYear || !isSameMonth || !isSameDate) {
-    return '上午';
-  }
-  if (now.getHours() < 12) return '上午';
-  if (now.getHours() < 18) return '下午';
-  return '晚上';
-};
-
 export const mergeEventIntoState = (currentEvents = [], eventToMerge) => {
   if (!eventToMerge) {
     return sortEventsByTime(currentEvents);
@@ -253,7 +223,7 @@ export const buildDateWithTime = (targetDate, timeValue, fallbackDate = null) =>
     .split(':')
     .map((value) => Number.parseInt(value, 10));
 
-  if (Number.isNaN(hours) || Number.isNaN(minutes)) {
+  if (!Number.isInteger(hours) || !Number.isInteger(minutes) || hours < 0 || hours > 23 || minutes < 0 || minutes > 59) {
     return null;
   }
 
@@ -264,47 +234,6 @@ export const buildDateWithTime = (targetDate, timeValue, fallbackDate = null) =>
 export const toTimeInputValue = (dateValue) => {
   const parsedDate = getValidDate(dateValue);
   return parsedDate ? format(parsedDate, 'HH:mm') : '';
-};
-
-export const buildDroppedEventTimeRange = (targetDate, estimatedHours, periodLabel, periodEvents = []) => {
-  const durationHours = Math.max(estimatedHours || 1, MIN_EVENT_DURATION_MS / (60 * 60 * 1000));
-  const start = new Date(targetDate);
-  start.setHours(PERIOD_START_HOURS[periodLabel] ?? 9, 0, 0, 0);
-
-  const sortedPeriodEvents = sortEventsByTime(periodEvents).filter((event) => event?.start_time);
-  if (sortedPeriodEvents.length > 0) {
-    const lastEvent = sortedPeriodEvents[sortedPeriodEvents.length - 1];
-    const lastEndTime = lastEvent?.end_time ? new Date(lastEvent.end_time) : new Date(lastEvent.start_time);
-    if (lastEndTime.getTime() > start.getTime()) {
-      start.setTime(lastEndTime.getTime());
-    }
-  }
-
-  const end = new Date(start.getTime() + durationHours * 60 * 60 * 1000);
-  return { start, end };
-};
-
-export const buildCustomEventInitialTimeRange = (
-  periodEvents = [],
-  periodLabel = '上午',
-  targetDate = new Date()
-) => {
-  const sortedPeriodEvents = sortEventsByTime(periodEvents).filter((event) => event?.start_time);
-  if (sortedPeriodEvents.length > 0) {
-    const lastEvent = sortedPeriodEvents[sortedPeriodEvents.length - 1];
-    const lastEndTime = getValidDate(lastEvent?.end_time) ?? getValidDate(lastEvent?.start_time);
-    if (lastEndTime) {
-      const start = new Date(lastEndTime);
-      const end = new Date(start.getTime() + MIN_EVENT_DURATION_MS);
-      return { start, end };
-    }
-  }
-
-  const baseDate = getValidDate(targetDate) ?? new Date();
-  const start = new Date(baseDate);
-  start.setHours(PERIOD_START_HOURS[periodLabel] ?? 9, 0, 0, 0);
-  const end = new Date(start.getTime() + MIN_EVENT_DURATION_MS);
-  return { start, end };
 };
 
 export const replaceEventsInState = (currentEvents = [], updatedEvents = []) => {

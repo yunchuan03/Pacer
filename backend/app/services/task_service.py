@@ -12,7 +12,6 @@ from app.db.repositories.subtask import SubtaskRepository
 from app.db.repositories.task import TaskRepository
 from app.db.utils import db_subtask_to_model, db_task_dependency_to_model, db_task_to_model
 from app.models.common import EventStatus, SourceType, TaskStatus
-from app.models.schedule import EventWorkLog
 from app.models.task import (
     CreateSubtaskRequest,
     CreateTaskRequest,
@@ -45,7 +44,6 @@ class TaskService:
         self.event_repo = event_repo or EventRepository(db)
 
     def _finish_placements(self, user_id, source_type, source_ids, current_event_id):
-        now = datetime.now()
         for event in self.event_repo.get_open_placements(
             user_id=user_id, source_type=source_type, source_ids=source_ids,
             since=datetime.combine(date.today(), time.min),
@@ -53,20 +51,21 @@ class TaskService:
             if event.id == current_event_id:
                 continue
             event.status = EventStatus.COMPLETED
-            if event.actual_start_time and not event.actual_end_time:
-                event.actual_end_time = now
-                work_log = getattr(event, "work_log", None)
-                if isinstance(work_log, dict) and work_log.get("planned_seconds") is not None:
-                    log = EventWorkLog.model_validate(work_log)
-                    log.close_interval(now)
-                    log.completion = "task"
-                    event.work_log = log.model_dump(mode="json")
+            if isinstance(event.work_log, dict):
+                event.work_log = {**event.work_log, "resumed_at": None, "completion": "task"}
+
+    @staticmethod
+    def _reset_planning(source):
+        source.remaining_minutes = None
+        source.defer_until = None
 
     def apply_task_status(self, task, status: TaskStatus, *, current_event_id: Optional[int] = None):
         task.status = status
         if status == TaskStatus.COMPLETED:
+            self._reset_planning(task)
             self._finish_placements(task.project.user_id, SourceType.TASK, [task.id], current_event_id)
             for subtask in task.subtasks:
+                self._reset_planning(subtask)
                 subtask.status = TaskStatus.COMPLETED
             if task.subtasks:
                 self._finish_placements(
@@ -77,6 +76,7 @@ class TaskService:
         subtask.status = status
         task = subtask.task
         if status == TaskStatus.COMPLETED:
+            self._reset_planning(subtask)
             self._finish_placements(task.project.user_id, SourceType.SUBTASK, [subtask.id], current_event_id)
         child_statuses = {child.status for child in task.subtasks}
         if child_statuses == {TaskStatus.COMPLETED}:

@@ -86,6 +86,25 @@ describe('IdeaTriageWorkspace 输入框', () => {
     expect(screen.getByLabelText('灵感倾倒输入框')).toHaveValue('写到一半的灵感');
   });
 
+  it.each([false, true])('清空对话时保留草稿，是否同时清除候选项由用户决定（%s）', (removeItems) => {
+    const state = createEmptyTriageState({
+      messages: [{ id: 'a1', role: 'assistant', content: '准备好候选项了' }],
+      profileState: { looseTodos: [{ id: 't1', title: '报销' }] },
+    });
+    usePiAgent.mockReturnValue(state);
+    const key = aiDraftKeys.ideaTriageDraft(1);
+    writeAiText(key, '未发送的灵感');
+    render(<IdeaTriageWorkspace />);
+    fireEvent.click(screen.getByRole('button', { name: '清空对话' }));
+    const checkbox = screen.getByRole('checkbox', { name: '同时清除候选项目和零散待办' });
+    expect(checkbox).not.toBeChecked();
+    if (removeItems) fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole('button', { name: '确认清空' }));
+    expect(state.resetSession).toHaveBeenCalledWith({ keepTriageItems: !removeItems });
+    expect(readAiText(key)).toBe('未发送的灵感');
+    expect(screen.getByLabelText('灵感倾倒输入框')).toHaveValue('未发送的灵感');
+  });
+
   it('已经有了上次草稿时优先展示暂存内容', () => {
     writeAiText(aiDraftKeys.ideaTriageDraft(1), '上次没写完的想法');
     render(<IdeaTriageWorkspace />);

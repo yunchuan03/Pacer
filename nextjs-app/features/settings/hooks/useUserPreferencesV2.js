@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { apiRequest } from '@/services/http';
 import { getCurrentUserId } from '@/services/userSession';
 
@@ -15,6 +15,7 @@ export const useUserPreferencesV2 = () => {
   const [preferences, setPreferences] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
+  const requestId = useRef(0);
 
   const createDefaultPreferences = useCallback(async () => {
     try {
@@ -41,18 +42,22 @@ export const useUserPreferencesV2 = () => {
     }
   }, []);
 
-  const fetchPreferences = useCallback(async () => {
+  const fetchPreferences = useCallback(async ({ silent = false } = {}) => {
+    const id = ++requestId.current;
     try {
-      setIsLoading(true);
+      if (!silent) setIsLoading(true);
       setError(null);
 
       const { data, error: requestError } = await apiRequest('/user-preferences-v2/', {
         method: 'GET',
       });
 
+      if (id !== requestId.current) return false;
       if (requestError) {
         if (isNotFoundError(requestError)) {
+          if (silent) return false;
           const defaultPrefs = await createDefaultPreferences();
+          if (id !== requestId.current) return false;
           setPreferences(defaultPrefs);
           return;
         }
@@ -61,10 +66,11 @@ export const useUserPreferencesV2 = () => {
 
       setPreferences(data);
     } catch (err) {
-      setError(err.message);
+      if (!silent) setError(err.message);
       console.error('Failed to fetch user preferences V2:', err);
+      return false;
     } finally {
-      setIsLoading(false);
+      if (!silent) setIsLoading(false);
     }
   }, [createDefaultPreferences]);
 
@@ -79,6 +85,7 @@ export const useUserPreferencesV2 = () => {
         throw new Error(requestError);
       }
 
+      requestId.current++;
       setPreferences(data);
       return data;
     } catch (err) {

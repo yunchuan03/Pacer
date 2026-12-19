@@ -21,6 +21,8 @@ class Subtask(BaseModel):
     description: Optional[str] = Field(None, description="子任务详细描述")
     status: TaskStatus = Field(TaskStatus.PENDING, description="子任务状态")
     estimated_hours: Optional[float] = Field(None, description="预估工时（小时）")
+    remaining_minutes: Optional[int] = None
+    defer_until: Optional[datetime] = None
     order: Optional[int] = Field(None, description="执行顺序")
     next_schedule: Optional[TaskSchedule] = None
     created_at: datetime = Field(default_factory=datetime.now)
@@ -43,6 +45,8 @@ class Task(BaseModel):
     description: Optional[str] = Field(None, description="任务详细描述")
     status: TaskStatus = Field(TaskStatus.PENDING, description="任务状态")
     estimated_hours: Optional[float] = Field(None, description="预估工时（小时）")
+    remaining_minutes: Optional[int] = None
+    defer_until: Optional[datetime] = None
     order: Optional[int] = Field(None, description="执行顺序")
     learning_resources: Optional[List[str]] = Field([], description="可参考资源")
     launch_link: Optional[TaskLaunchLink] = None

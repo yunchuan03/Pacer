@@ -2,37 +2,32 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'next/navigation';
-import { format, isSameDay } from 'date-fns';
+import { addDays, format, isSameDay, isToday, startOfDay } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
 
 import ConfirmDialog from '@/components/ui/ConfirmDialog';
 import { useModal } from '@/context/ModalContext';
 import useForegroundSync from '@/hooks/useForegroundSync';
 import { getCurrentUserId } from '@/services/userSession';
-import { continueScheduleEvent } from '@/services/scheduleApi';
+import { fixPlannedBlocks, saveDayBudget, updateTaskProgress } from '@/services/scheduleApi';
+import useRollingPlan from './useRollingPlan';
 import { getCachedView, invalidateCachedView, setCachedView } from '@/utils/viewCache';
 
 import {
   DEFAULT_EVENT_DURATION_MS,
-  MIN_EVENT_DURATION_MS,
   PERIODS,
   TASK_ADD_EVENT,
   TASK_LIBRARY_REFRESH_EVENT,
 } from '../constants';
 import {
-  buildCustomEventInitialTimeRange,
   buildDateWithTime,
-  buildDroppedEventTimeRange,
   buildSwappedEvents,
   formatScheduleTime,
   getDayOfWeek,
-  getDefaultPeriod,
-  getNextTimerTransition,
+  getEventDurationMs,
   getPeriodLabel,
   getResolvedSourceType,
-  getTimerActionTarget,
   getValidDate,
-  isCompletedEvent,
   isSubtaskEvent,
   isTaskEvent,
   mergeEventIntoState,
@@ -41,13 +36,13 @@ import {
   replaceEventsInState,
   sortEventsByTime,
 } from '../utils/scheduleEventUtils';
+import { findConflict, findOpenSlot, preferenceForDate, roundUpToFiveMinutes, taskMinutes } from '../utils/scheduleSlots';
 import {
   createScheduleEvent,
   deleteScheduleEvent,
   fetchDailySchedule,
   fetchDayPreference,
   generateDailySchedule,
-  requestScheduleTimer,
   updateScheduleEvent,
 } from '../services/scheduleService';
 
@@ -72,15 +67,17 @@ function ScheduleConfirmModal({
     [onClose, onResolve]
   );
 
-  useEffect(
-    () => () => {
-      if (!settledRef.current) {
-        settledRef.current = true;
-        onResolve(false);
-      }
-    },
-    [onResolve]
-  );
+  const mounted = useRef(false);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      // StrictMode remounts the dialog immediately. Only a real dismissal cancels the action.
+      queueMicrotask(() => {
+        if (!mounted.current && !settledRef.current) onResolve(false);
+      });
+    };
+  }, [onResolve]);
 
   return (
     <ConfirmDialog
@@ -104,13 +101,17 @@ export default function useScheduleEvents() {
   const [currentDate, setCurrentDate] = useState(
     () => parseScheduleDateParam(dateParam) || new Date()
   );
-  const initialDateKey = `schedule:u${getCurrentUserId()}:${format(
-    parseScheduleDateParam(dateParam) || new Date(),
-    'yyyy-MM-dd'
-  )}`;
-  const initialCachedSchedule = getCachedView(initialDateKey);
+  const dateKey = format(currentDate, 'yyyy-MM-dd');
+  const dayCacheKey = `schedule:u${getCurrentUserId()}:${dateKey}`;
+  const initialCachedSchedule = getCachedView(dayCacheKey);
   const [events, setEvents] = useState(() => initialCachedSchedule?.events || []);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(() => !initialCachedSchedule);
+  const [weekly, setPreference] = useState(null);
+  const [placing, setPlacing] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [placementNotice, setPlacementNotice] = useState('');
+  const writing = useRef(false);
+  const queuedTask = useRef(null);
   const [error, setError] = useState('');
   const [schedulingSummary, setSchedulingSummary] = useState(
     () => initialCachedSchedule?.schedulingSummary ?? null
@@ -123,9 +124,25 @@ export default function useScheduleEvents() {
   const [composerPeriod, setComposerPeriod] = useState(null);
   const [mutatingEventIds, setMutatingEventIds] = useState({});
   const [phaseCompletedNotice, setPhaseCompletedNotice] = useState(null);
-  const [continuationNotice, setContinuationNotice] = useState(null);
   const scrolledEventRef = useRef(null);
   const loadSequence = useRef(0);
+  const selectedDay = useRef(dateKey);
+
+  const handleDateChange = useCallback((newDate) => {
+    if (!newDate || isSameDay(newDate, currentDate)) return;
+    selectedDay.current = format(newDate, 'yyyy-MM-dd');
+    ++loadSequence.current;
+    setEvents([]);
+    setPreference(null);
+    setSchedulingSummary(null);
+    setPlacementNotice('');
+    setError('');
+    setLoading(true);
+    setCurrentDate(newDate);
+    setComposerPeriod(null);
+    setPhaseCompletedNotice(null);
+    setExpandedPeriods({ 上午: true, 下午: true, 晚上: true });
+  }, [currentDate]);
 
   useEffect(() => {
     if (!eventParam || scrolledEventRef.current === eventParam) return;
@@ -138,14 +155,12 @@ export default function useScheduleEvents() {
     }
   }, [eventParam, events, loading]);
 
+  const previousParam = useRef(dateParam);
   useEffect(() => {
-    const parsedDate = parseScheduleDateParam(dateParam);
-    if (!parsedDate) {
-      return;
-    }
-    setCurrentDate(parsedDate);
-    setComposerPeriod(null);
-  }, [dateParam]);
+    if (previousParam.current === dateParam) return;
+    previousParam.current = dateParam;
+    handleDateChange(parseScheduleDateParam(dateParam) || new Date());
+  }, [dateParam, handleDateChange]);
 
   const confirmWithDialog = useCallback(
     ({ title, description, confirmLabel = '确认', cancelLabel = '取消', tone = 'danger' }) =>
@@ -171,6 +186,11 @@ export default function useScheduleEvents() {
 
   const setEventMutating = useCallback((eventId, isMutating) => {
     if (!eventId) return;
+    if (isMutating) {
+      ++loadSequence.current;
+      invalidateCachedView(dayCacheKey);
+      setPlacementNotice('');
+    }
     setMutatingEventIds((currentState) => {
       const nextState = { ...currentState };
       if (isMutating) {
@@ -180,14 +200,15 @@ export default function useScheduleEvents() {
       }
       return nextState;
     });
-  }, []);
+  }, [dayCacheKey]);
 
   const isEventMutating = useCallback((eventId) => Boolean(mutatingEventIds[eventId]), [mutatingEventIds]);
 
   const refreshSchedule = useCallback(
     async (targetDate = currentDate, showLoading = false, { preserveEvents = false } = {}) => {
-      const sequence = ++loadSequence.current;
       const scheduleDate = format(targetDate, 'yyyy-MM-dd');
+      if (selectedDay.current !== scheduleDate) return false;
+      const sequence = ++loadSequence.current;
       const cacheKey = `schedule:u${getCurrentUserId()}:${scheduleDate}`;
       const cached = preserveEvents ? undefined : getCachedView(cacheKey);
       if (cached) {
@@ -224,10 +245,25 @@ export default function useScheduleEvents() {
 
   useEffect(() => {
     void refreshSchedule(currentDate, true);
+    let disposed = false;
+    Promise.resolve(fetchDayPreference(getDayOfWeek(currentDate))).then((result) => {
+      if (!disposed) setPreference(result?.data ?? null);
+    });
+    return () => { disposed = true; };
   }, [currentDate, refreshSchedule]);
 
+  const busy = placing || generating || Object.keys(mutatingEventIds).length > 0;
+  const planning = useRollingPlan({ currentDate, busy, loading, events });
+  const preference = useMemo(() => planning.plan?.day.preference ?? preferenceForDate(weekly, currentDate),
+    [currentDate, planning.plan, weekly]);
   useForegroundSync(
-    useCallback(() => refreshSchedule(currentDate, false), [currentDate, refreshSchedule]),
+    useCallback(async () => {
+      if (busy || loading) return false;
+      const refreshed = await refreshSchedule(currentDate, false, { preserveEvents: true });
+      if (refreshed === false) return false;
+      window.dispatchEvent(new Event(TASK_LIBRARY_REFRESH_EVENT));
+      return true;
+    }, [busy, currentDate, loading, refreshSchedule]),
     { enabled: true, pollIntervalMs: 8000 }
   );
 
@@ -241,15 +277,6 @@ export default function useScheduleEvents() {
         },
         { 上午: [], 下午: [], 晚上: [], 待安排: [] }
       ),
-    [events]
-  );
-
-  const eventStats = useMemo(
-    () => ({
-      totalCount: events.length,
-      taskCount: events.filter((event) => isTaskEvent(event) || isSubtaskEvent(event)).length,
-      completedCount: events.filter((event) => isCompletedEvent(event)).length,
-    }),
     [events]
   );
 
@@ -275,13 +302,14 @@ export default function useScheduleEvents() {
         }
 
         const updatedEvent = { ...nextEvent, ...data };
+        if (dateKey !== selectedDay.current) return true;
         setEvents((currentEvents) => (
           targetDate && !isSameDay(targetDate, currentDate)
             ? currentEvents.filter(({ id }) => id !== event.id)
             : mergeEventIntoState(currentEvents, updatedEvent)
         ));
 
-        if (targetDate) {
+        if (targetDate && !isSameDay(targetDate, currentDate)) {
           const cachePrefix = `schedule:u${getCurrentUserId()}:`;
           invalidateCachedView(`${cachePrefix}${format(currentDate, 'yyyy-MM-dd')}`);
           invalidateCachedView(`${cachePrefix}${format(targetDate, 'yyyy-MM-dd')}`);
@@ -305,7 +333,7 @@ export default function useScheduleEvents() {
         setEventMutating(event.id, false);
       }
     },
-    [currentDate, refreshSchedule, setEventMutating]
+    [currentDate, dateKey, refreshSchedule, setEventMutating]
   );
 
   const persistMultipleEvents = useCallback(
@@ -335,8 +363,8 @@ export default function useScheduleEvents() {
 
         return true;
       } catch (updateError) {
-        setError(updateError instanceof Error ? updateError.message : '顺序更新失败');
         await refreshSchedule(currentDate);
+        setError(updateError instanceof Error ? updateError.message : '顺序更新失败');
         return false;
       } finally {
         updatedEvents.forEach((event) => setEventMutating(event.id, false));
@@ -345,356 +373,372 @@ export default function useScheduleEvents() {
     [currentDate, refreshSchedule, setEventMutating]
   );
 
-  const createTaskEvent = useCallback(
-    async (task, periodLabel = getDefaultPeriod(currentDate)) => {
-      const normalizedPeriod = PERIODS.includes(periodLabel) ? periodLabel : getDefaultPeriod(currentDate);
-      const periodEvents = groupedEvents[normalizedPeriod] || [];
-      const { start, end } = buildDroppedEventTimeRange(
-        currentDate,
-        task?.estimated_hours,
-        normalizedPeriod,
-        periodEvents
-      );
-
-      const payload = {
-        user_id: getCurrentUserId(),
-        title: task?.title || '未命名任务',
-        description: task?.description || '',
-        start_time: formatScheduleTime(start),
-        end_time: formatScheduleTime(end),
-        is_flexible: true,
-        source_type:
-          String(task?.kind || task?.source_type || 'task').toLowerCase() === 'subtask' ? 'subtask' : 'task',
-        source_id: task?.id || null,
-        status: 'pending',
-      };
-
-      const idempotencyKey = payload.source_id
-        ? `task-placement:${format(currentDate, 'yyyy-MM-dd')}:${payload.source_type}:${payload.source_id}`
-        : undefined;
+  const createPlacement = useCallback(async (payload, task) => {
+    if (writing.current || loading) return false;
+    writing.current = true;
+    setPlacing(true);
+    setPlacementNotice('');
+    setError('');
+    const idempotencyKey = payload.source_id
+      ? `task-placement:${dateKey}:${payload.source_type}:${payload.source_id}`
+      : undefined;
+    try {
       const { data, error: requestError } = await createScheduleEvent(payload, { idempotencyKey });
       if (requestError) {
-        setError(requestError);
+        if (dateKey === selectedDay.current) setError(requestError);
         return false;
       }
-
-      setError('');
-      setEvents((currentEvents) =>
-        mergeEventIntoState(currentEvents, {
-          ...payload,
-          ...(data || {}),
-          source_type: data?.source_type || payload.source_type,
-          source_id: data?.source_id ?? payload.source_id,
-          launch_link: data?.launch_link ?? task?.launch_link ?? null,
-          status: data?.status || payload.status,
-        })
-      );
-
-      if (task?.id && typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, {
-            detail: { taskId: task.id, reason: 'task_scheduled', sourceType: payload.source_type },
-          })
-        );
+      invalidateCachedView(dayCacheKey);
+      if (dateKey === selectedDay.current) {
+        ++loadSequence.current;
+        const created = { ...payload, ...data, launch_link: data?.launch_link ?? task?.launch_link ?? null };
+        setEvents((current) => mergeEventIntoState(current, created));
+        const period = getPeriodLabel(created);
+        setExpandedPeriods((current) => ({ ...current, [period]: true }));
+        setSchedulingSummary(null);
+        setPlacementNotice(`已安排「${created.title}」 · ${format(new Date(created.start_time), 'HH:mm')}–${format(new Date(created.end_time), 'HH:mm')}`);
+        if (!task) setComposerPeriod(null);
       }
-
+      if (task?.id) {
+        window.dispatchEvent(new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, {
+          detail: { taskId: task.id, reason: 'task_scheduled', sourceType: payload.source_type },
+        }));
+      }
       return true;
-    },
-    [currentDate, groupedEvents]
-  );
+    } finally {
+      writing.current = false;
+      setPlacing(false);
+    }
+  }, [dateKey, dayCacheKey, loading]);
 
-  const createCustomEvent = useCallback(
-    async ({ title, description, startTime, endTime, periodLabel }) => {
-      const fallbackRange = buildCustomEventInitialTimeRange(
-        groupedEvents[periodLabel] || [],
-        periodLabel,
-        currentDate
-      );
-      const startDate =
-        buildDateWithTime(currentDate, startTime, fallbackRange.start) ??
-        (fallbackRange.start ? new Date(fallbackRange.start) : null);
-      let endDate =
-        buildDateWithTime(currentDate, endTime, fallbackRange.end) ??
-        (fallbackRange.end ? new Date(fallbackRange.end) : null);
+  const previewTaskSlot = useCallback((task, periodLabel) => {
+    const period = PERIODS.includes(periodLabel) ? periodLabel : null;
+    const key = (task.kind || task.source_type || 'task') + ':' + task.id;
+    const plan = planning.plan;
+    return findOpenSlot({
+      date: currentDate, events, preference, period, allowShorter: true,
+      workday: plan?.day.rest ? null : plan?.day,
+      minutes: plan?.remainingByTask.get(key) ?? taskMinutes(task?.estimated_hours, task?.remaining_minutes),
+    });
+  }, [currentDate, events, preference, planning.plan]);
 
-      if (!startDate || !endDate) {
-        setError('请先填写开始时间和结束时间');
-        return false;
-      }
+  const createTaskEvent = useCallback(async (task, periodLabel, acceptedMinutes) => {
+    const slot = previewTaskSlot(task, periodLabel);
+    if (!slot) {
+      setError(`${periodLabel || '当天'}没有剩余空档，请调整工作量或换一天。`);
+      return false;
+    }
+    if (slot.shortMinutes && acceptedMinutes !== slot.shortMinutes) {
+      const ok = await confirmWithDialog({
+        title: '先安排一段？',
+        description: `「${task.title}」可以先做 ${slot.shortMinutes} 分钟（${format(slot.start, 'HH:mm')}–${format(slot.end, 'HH:mm')}）。没做完时，可以填写还需多少分钟。`,
+        confirmLabel: '安排这一段', tone: 'default',
+      });
+      if (!ok || selectedDay.current !== dateKey) return false;
+    }
+    return createPlacement({
+      user_id: getCurrentUserId(),
+      title: task?.title || '未命名任务',
+      description: task?.description || '',
+      start_time: formatScheduleTime(slot.start),
+      end_time: formatScheduleTime(slot.end),
+      is_flexible: true,
+      source_type: String(task?.kind || task?.source_type || 'task').toLowerCase() === 'subtask' ? 'subtask' : 'task',
+      source_id: task?.id || null,
+      status: 'pending',
+    }, task);
+  }, [confirmWithDialog, createPlacement, dateKey, previewTaskSlot]);
 
-      if (endDate.getTime() <= startDate.getTime()) {
-        endDate = new Date(startDate.getTime() + MIN_EVENT_DURATION_MS);
-      }
-
-      const payload = {
-        user_id: getCurrentUserId(),
-        title: title.trim(),
-        description: description?.trim() || '',
-        start_time: formatScheduleTime(startDate),
-        end_time: formatScheduleTime(endDate),
-        is_flexible: true,
-        source_type: 'custom',
-        source_id: null,
-        status: 'pending',
-      };
-
-      const { data, error: requestError } = await createScheduleEvent(payload);
-      if (requestError) {
-        setError(requestError);
-        return false;
-      }
-
-      setError('');
-      setEvents((currentEvents) =>
-        mergeEventIntoState(currentEvents, {
-          ...payload,
-          ...(data || {}),
-        })
-      );
-      setComposerPeriod(null);
-      return true;
-    },
-    [currentDate, groupedEvents]
-  );
+  const createCustomEvent = useCallback(async ({ title, description, startTime, endTime, endsAtMidnight }) => {
+    const start = buildDateWithTime(currentDate, startTime);
+    const end = buildDateWithTime(endsAtMidnight ? addDays(currentDate, 1) : currentDate, endTime);
+    if (!title?.trim() || !start || !end || end <= start) {
+      setError(!title?.trim() ? '请输入日程标题。' : '结束时间须晚于开始时间。');
+      return false;
+    }
+    const conflict = findConflict(events, start, end);
+    if (conflict) {
+      setError(`与「${conflict.title}」时间冲突，请调整时段。`);
+      return false;
+    }
+    return createPlacement({
+      user_id: getCurrentUserId(),
+      title: title.trim(),
+      description: description?.trim() || '',
+      start_time: formatScheduleTime(start),
+      end_time: formatScheduleTime(end),
+      is_flexible: true,
+      source_type: 'custom',
+      source_id: null,
+      status: 'pending',
+    });
+  }, [createPlacement, currentDate, events]);
 
   useEffect(() => {
+    if (!loading && queuedTask.current) {
+      const queued = queuedTask.current;
+      queuedTask.current = null;
+      if (!error && queued.dateKey === dateKey) void createTaskEvent(queued.task, queued.period);
+    }
     const handleQuickAdd = (browserEvent) => {
       const { task, period } = browserEvent?.detail || {};
       if (!task) {
         return;
       }
-      void createTaskEvent(task, period);
+      if (loading) queuedTask.current = { task, period, dateKey };
+      else void createTaskEvent(task, period);
     };
 
     window.addEventListener(TASK_ADD_EVENT, handleQuickAdd);
     return () => {
       window.removeEventListener(TASK_ADD_EVENT, handleQuickAdd);
     };
-  }, [createTaskEvent]);
+  }, [createTaskEvent, dateKey, error, loading]);
 
-  const handleDateChange = (newDate) => {
-    setCurrentDate(newDate);
-    setComposerPeriod(null);
+  const handleBudgetChange = async (budget) => {
+    if (writing.current || busy) return false;
+    writing.current = true;
+    setPlacing(true);
+    setError('');
+    try {
+      const result = await saveDayBudget(dateKey, budget);
+      if (result.error) {
+        setError(result.error);
+        return false;
+      }
+      if (selectedDay.current === dateKey) {
+        setPreference(result.data);
+        setSchedulingSummary(null);
+        setPlacementNotice(budget ? '仅调整了这一天的工作量，已固定的安排保留。' : '已恢复每周设置。');
+      }
+      planning.retry();
+      return true;
+    } finally {
+      writing.current = false;
+      setPlacing(false);
+    }
   };
 
-  const shouldPromptRestDay = useCallback(async () => {
-    const dayOfWeek = getDayOfWeek(currentDate);
-    const { data, error: requestError } = await fetchDayPreference(dayOfWeek);
-
-    if (requestError || !data) {
-      return false;
-    }
-
-    const maxDailyHours = Number(data?.max_daily_hours ?? 0);
-    return data?.is_workday === false || maxDailyHours <= 0;
-  }, [currentDate]);
-
-  const handleGenerateDaily = async (forceWorkday = false) => {
-    const shouldForceWorkday = typeof forceWorkday === 'boolean' ? forceWorkday : false;
+  const handleFixBlocks = async (block = null) => {
+    const plan = planning.plan;
+    if (writing.current || busy || loading || !plan || planning.refreshing) return;
+    const blocks = block ? [block] : [...plan.firstBlocks.values()];
+    writing.current = true;
+    setGenerating(true);
     setError('');
-    let nextForceWorkday = shouldForceWorkday;
+    setPlacementNotice('');
+    try {
+      const result = await fixPlannedBlocks({
+        schedule_date: dateKey,
+        not_before: formatScheduleTime(new Date()),
+        include_habits: !block,
+        ...(plan.route ? { today_route: plan.route } : {}),
+        ...(plan.todayTasks ? { today_tasks: plan.todayTasks } : {}),
+        blocks: blocks.map(({ task, start, end }) => ({
+          source_type: task.kind, source_id: task.id,
+          start_time: formatScheduleTime(new Date(start)), end_time: formatScheduleTime(new Date(end)),
+        })),
+      });
+      if (result.error) {
+        if (selectedDay.current === dateKey) setError(result.error);
+        return;
+      }
+      invalidateCachedView(dayCacheKey);
+      window.dispatchEvent(new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, { detail: { reason: 'schedule_generated' } }));
+      if (selectedDay.current !== dateKey) return;
+      ++loadSequence.current;
+      const updated = sortEventsByTime(normalizeEvents(result.data));
+      setEvents(updated);
+      setExpandedPeriods({ 上午: true, 下午: true, 晚上: true });
+      setSchedulingSummary(block ? null : result.data.scheduling_summary);
+      if (block) {
+        setPlacementNotice(`已固定「${block.task.title}」 · ${format(block.start, 'HH:mm')}–${format(block.end, 'HH:mm')}`);
+      }
+    } finally {
+      writing.current = false;
+      setGenerating(false);
+    }
+  };
 
-    if (!nextForceWorkday) {
-      const needsRestDayConfirm = await shouldPromptRestDay();
-      if (needsRestDayConfirm) {
+  const handleGenerateDaily = async () => {
+    if (writing.current || loading || startOfDay(currentDate) < startOfDay(new Date())) return;
+    if (planning.plan?.enabled && !planning.plan.day.rest) return handleFixBlocks();
+    writing.current = true;
+    setGenerating(true);
+    setError('');
+    setPlacementNotice('');
+    try {
+      const day = preference || (await fetchDayPreference(getDayOfWeek(currentDate)))?.data;
+      if (dateKey !== selectedDay.current) return;
+      const restDay = day?.is_workday === false || (day?.max_daily_hours != null && Number(day.max_daily_hours) <= 0);
+      if (restDay) {
         const scheduleLabel = format(currentDate, 'M月d日 EEEE', { locale: zhCN });
         const confirmed = await confirmWithDialog({
           title: '确认在休息日安排日程',
           description: `${scheduleLabel} 被设定为休息日，是否继续安排工作日程？`,
           confirmLabel: '继续安排',
-          cancelLabel: '取消',
-          tone: 'danger',
+          tone: 'default',
         });
-        if (!confirmed) {
-          return;
-        }
-        nextForceWorkday = true;
+        if (!confirmed || dateKey !== selectedDay.current) return;
       }
-    }
 
-    setLoading(true);
-    try {
-      const scheduleDate = format(currentDate, 'yyyy-MM-dd');
-      const { data, error: requestError } = await generateDailySchedule(scheduleDate, nextForceWorkday);
-
+      const earliest = isToday(currentDate) ? formatScheduleTime(roundUpToFiveMinutes(new Date())) : undefined;
+      const { data, error: requestError } = await generateDailySchedule(dateKey, restDay, earliest);
       if (requestError) {
-        setError(requestError);
-        setSchedulingSummary(null);
+        if (dateKey === selectedDay.current) {
+          setError(requestError);
+          setSchedulingSummary(null);
+        }
         return;
       }
-
       const nextEvents = sortEventsByTime(normalizeEvents(data));
       const nextSummary = data?.scheduling_summary ?? null;
-      setCachedView(`schedule:u${getCurrentUserId()}:${scheduleDate}`, { events: nextEvents, schedulingSummary: nextSummary });
-      setEvents(nextEvents);
-      setSchedulingSummary(nextSummary);
-
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, {
-            detail: { reason: 'schedule_generated' },
-          })
-        );
+      setCachedView(dayCacheKey, { events: nextEvents, schedulingSummary: nextSummary });
+      if (selectedDay.current === dateKey) {
+        ++loadSequence.current;
+        setEvents(nextEvents);
+        setSchedulingSummary(nextSummary);
+        setExpandedPeriods({ 上午: true, 下午: true, 晚上: true });
       }
+      window.dispatchEvent(new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, {
+        detail: { reason: 'schedule_generated' },
+      }));
     } finally {
-      setLoading(false);
+      writing.current = false;
+      setGenerating(false);
     }
   };
 
-  const applyLinkedTimerAction = async (event, action, optimisticUpdates) => {
-    const timerTargetId = getTimerActionTarget(event);
-    const shouldRefreshTaskLibrary = action === 'pause' || isTaskEvent(event) || isSubtaskEvent(event);
-
+  const handleStatusToggle = async (event, { block, action = 'complete', minutes } = {}) => {
+    if (writing.current || busy || event?.status === 'canceled' || (!event && !block)) return false;
+    const linked = block || (event.source_id && (isTaskEvent(event) || isSubtaskEvent(event)));
+    if (event?.status === 'completed') {
+      if (event.work_log?.completion) return false;
+      return persistEventUpdate(event, { status: 'pending' }, { refreshTaskLibrary: Boolean(linked) });
+    }
+    const start = block?.start ?? +new Date(event.start_time);
+    const later = roundUpToFiveMinutes(new Date(Math.max(Date.now(), start) + 30 * 60000));
+    if (action === 'defer' && !block && (!linked || !planning.plan?.enabled)) {
+      const slot = findOpenSlot({
+        date: currentDate, events, preference, after: later, exceptId: event.id,
+        respectWindows: true,
+        minutes: getEventDurationMs(event) / 60000,
+      });
+      return handleReschedule(event, slot);
+    }
+    if (!linked) return persistEventUpdate(event, { status: 'completed' });
+    const key = block?.key ?? event.id;
+    writing.current = true;
+    setEventMutating(key, true);
     setError('');
-    setEventMutating(event.id, true);
-    setEvents((currentEvents) => mergeEventIntoState(currentEvents, { ...event, ...optimisticUpdates }));
-
+    setPlacementNotice('');
     try {
-      const timerSourceType = getResolvedSourceType(event) || null;
-      const timerResult = await requestScheduleTimer(timerTargetId, action, timerSourceType, event.id);
-      if (timerResult?.error) {
-        throw new Error(timerResult.error);
+      const { data, error: failure } = await updateTaskProgress({
+        source_type: block?.task.kind ?? getResolvedSourceType(event),
+        source_id: block?.task.id ?? event.source_id,
+        ...(block ? { start_time: formatScheduleTime(new Date(start)), end_time: formatScheduleTime(new Date(block.end)) }
+          : { event_id: event.id }),
+        action,
+        ...(action === 'remaining' ? { remaining_minutes: minutes } : {}),
+        ...(action === 'defer' ? { defer_until: formatScheduleTime(later) } : {}),
+      });
+      if (failure) throw new Error(failure);
+      invalidateCachedView(dayCacheKey);
+      window.dispatchEvent(new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, { detail: { reason: 'task_status_changed' } }));
+      if (dateKey !== selectedDay.current) return true;
+      if (data?.phase_completed && data.project_id) {
+        setPhaseCompletedNotice({ projectId: data.project_id, phaseTitle: data.completed_phase_title || '当前阶段' });
       }
-
-      const timerData = timerResult.data || {};
-      if (timerData.phase_completed && timerData.project_id) {
-        setPhaseCompletedNotice({
-          projectId: timerData.project_id,
-          phaseTitle: timerData.completed_phase_title || '当前阶段',
-        });
-      }
-      setEvents((currentEvents) =>
-        mergeEventIntoState(currentEvents, {
-          ...event,
-          ...optimisticUpdates,
-          status: timerData.event_status || optimisticUpdates.status,
-          actual_start_time:
-            timerData.actual_start_time ?? optimisticUpdates.actual_start_time ?? event.actual_start_time ?? null,
-          actual_end_time:
-            timerData.actual_end_time ?? optimisticUpdates.actual_end_time,
-          work_log: timerData.work_log ?? event.work_log,
-        })
-      );
-
-      if (shouldRefreshTaskLibrary && typeof window !== 'undefined') {
-        window.dispatchEvent(
-          new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, {
-            detail: { taskId: event.source_id, reason: 'task_status_changed' },
-          })
-        );
-      }
+      if (action === 'remaining') setPlacementNotice(planning.plan?.enabled
+        ? `已按剩余 ${minutes} 分钟重新安排。` : `已保存剩余 ${minutes} 分钟，可从任务库重新安排。`);
+      if (action === 'defer') setPlacementNotice(`将在 ${format(later, 'M月d日 HH:mm')} 之后找空档。`);
+      await refreshSchedule(currentDate, false, { preserveEvents: true });
       return true;
-    } catch (updateError) {
-      await refreshSchedule(currentDate);
-      setError(updateError instanceof Error ? updateError.message : '状态更新失败');
+    } catch (problem) {
+      if (dateKey === selectedDay.current) {
+        await refreshSchedule(currentDate, false, { preserveEvents: true });
+        setError(problem.message || '任务进度更新失败，请重试。');
+      }
       return false;
     } finally {
-      setEventMutating(event.id, false);
+      setEventMutating(key, false);
+      writing.current = false;
     }
-  };
-
-  const handleStatusToggle = async (event, { complete = false } = {}) => {
-    if (event.status === 'canceled' || event.work_log?.completion === 'task' || isEventMutating(event.id)) return;
-    if (complete || event.work_log?.completion === 'segment') {
-      return applyLinkedTimerAction(event, 'stop', {
-        status: 'completed', actual_end_time: event.actual_end_time || new Date().toISOString(),
-      });
-    }
-    const transition = getNextTimerTransition(event);
-    if (transition.action === 'restart') {
-      const confirmed = await confirmWithDialog({
-        title: '确认重新开始计时',
-        description: '该事项已完成。若刚才是误触，确认后将重新开始计时。是否继续？',
-        confirmLabel: '重新开始',
-        cancelLabel: '取消',
-        tone: 'danger',
-      });
-      if (!confirmed) return;
-    }
-
-    const now = new Date().toISOString();
-    if (!getTimerActionTarget(event)) {
-      const updates = { status: transition.nextStatus };
-      if (transition.action === 'restart') updates.actual_start_time = now;
-      return persistEventUpdate(event, updates, {
-        optimisticEvent: { ...event, ...updates },
-      });
-    }
-    if (transition.action === 'stop') {
-      await applyLinkedTimerAction(event, 'stop', {
-        status: 'completed',
-        actual_end_time: now,
-      });
-    } else {
-      await applyLinkedTimerAction(event, 'start', {
-        status: 'in_progress',
-        actual_start_time: transition.action === 'start' ? event.actual_start_time || now : now,
-        actual_end_time: null,
-      });
-    }
-  };
-
-  const handleFinishSegment = (event) => {
-    if (isEventMutating(event.id)) return false;
-    return applyLinkedTimerAction(event, 'finish_segment', {
-      status: 'completed', actual_end_time: new Date().toISOString(),
-    });
-  };
-
-  const handleContinueEvent = async (event) => {
-    if (isEventMutating(event.id)) return false;
-    setError('');
-    setEventMutating(event.id, true);
-    try {
-      const { data, error: requestError } = await continueScheduleEvent(event.id, formatScheduleTime(new Date()));
-      if (requestError || !data?.id) {
-        setError(requestError || '续排失败，请重试');
-        return false;
-      }
-      const start = getValidDate(data.start_time);
-      if (start && isSameDay(start, currentDate)) {
-        setEvents((previous) => mergeEventIntoState(previous, data));
-      }
-      setContinuationNotice(data);
-      window.dispatchEvent(new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, { detail: { taskId: data.source_id } }));
-      return true;
-    } finally {
-      setEventMutating(event.id, false);
-    }
-  };
-
-  const handlePauseEvent = (event) => {
-    if (!event?.id || isEventMutating(event.id)) return false;
-    if (getTimerActionTarget(event)) {
-      return applyLinkedTimerAction(event, 'pause', { status: 'pending', actual_end_time: null });
-    }
-    return persistEventUpdate(event, { status: 'pending' }, {
-      optimisticEvent: { ...event, status: 'pending', actual_end_time: null },
-      refreshTaskLibrary: true,
-    });
   };
 
   const handleEditEvent = (event, updates, date) => {
     const targetDate = parseScheduleDateParam(date);
     if (!targetDate || !event?.id || isEventMutating(event.id)) return false;
-    return persistEventUpdate(event, updates, { targetDate });
+    return persistEventUpdate(event, updates, { targetDate, refreshTaskLibrary: !isSameDay(targetDate, currentDate) });
   };
 
-  const handleDeleteEvent = async (event) => {
-    if (!event?.id) {
-      return;
+  const handleReschedule = async (event, suggestedSlot) => {
+    if (busy || !['pending', 'in_progress'].includes(event.status)) return;
+    let targetDate = currentDate;
+    let slot = suggestedSlot;
+    if (!slot) {
+      targetDate = addDays(new Date(Math.max(+startOfDay(currentDate), +startOfDay(new Date()))), 1);
+      setEventMutating(event.id, true);
+      try {
+        const [schedule, day] = await Promise.all([
+          fetchDailySchedule(format(targetDate, 'yyyy-MM-dd')), fetchDayPreference(getDayOfWeek(targetDate)),
+        ]);
+        if (dateKey !== selectedDay.current) return;
+        if (schedule.error || day.error) {
+          setError(schedule.error || day.error);
+          return;
+        }
+        slot = findOpenSlot({
+          date: targetDate, events: normalizeEvents(schedule.data), preference: day.data,
+          minutes: getEventDurationMs(event) / 60_000, exceptId: event.id,
+        });
+        if (!slot) {
+          setError('次日也没有足够的连续空档，请手动调整日期或时长。');
+          return;
+        }
+        if (!(await confirmWithDialog({
+          title: '确认改期',
+          description: `将「${event.title}」移至${day.data?.is_workday === false ? '休息日 ' : ''}${format(slot.start, 'M月d日 HH:mm')}–${format(slot.end, 'HH:mm')}？`,
+          confirmLabel: '确认改期', tone: 'default',
+        }))) return;
+      } finally {
+        setEventMutating(event.id, false);
+      }
     }
+    const saved = await handleEditEvent(event, {
+      start_time: formatScheduleTime(slot.start), end_time: formatScheduleTime(slot.end),
+    }, format(targetDate, 'yyyy-MM-dd'));
+    if (saved) {
+      setPlacementNotice(`「${event.title}」已移至 ${format(slot.start, 'M月d日 HH:mm')}–${format(slot.end, 'HH:mm')}`);
+    }
+  };
 
+  const handleDeleteEvent = async (event, release = false) => {
+    if (!event?.id || isEventMutating(event.id)) return;
+    const confirmed = await confirmWithDialog(release ? {
+      title: '解除固定时间？',
+      description: `移除「${event.title}」的固定时段，保留原任务和已记录的工时，按剩余工作量重新分配。`,
+      confirmLabel: '转为弹性安排', tone: 'default',
+    } : {
+      title: '删除这条日程？',
+      description: `「${event.title}」${event.actual_start_time ? '及历史工时记录' : ''}将被删除。${isTaskEvent(event) || isSubtaskEvent(event) ? '关联的项目任务会保留。' : ''}`,
+      confirmLabel: '删除',
+    });
+    if (!confirmed || dateKey !== selectedDay.current) return;
     setError('');
     setEventMutating(event.id, true);
     setEvents((currentEvents) => currentEvents.filter((currentEvent) => currentEvent.id !== event.id));
 
     try {
-      const { error: requestError } = await deleteScheduleEvent(event.id);
+      const { error: requestError } = await deleteScheduleEvent(event.id, release);
       if (requestError) {
         throw new Error(requestError);
       }
 
+      if (release && dateKey === selectedDay.current) {
+        setSchedulingSummary(null);
+        setPlacementNotice(`已解除「${event.title}」的固定时间，任务会按进度重新分配。`);
+      }
       if ((isTaskEvent(event) || isSubtaskEvent(event)) && typeof window !== 'undefined') {
         window.dispatchEvent(
           new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, {
@@ -703,8 +747,8 @@ export default function useScheduleEvents() {
         );
       }
     } catch (deleteError) {
-      setError(deleteError instanceof Error ? deleteError.message : '删除事件失败');
       await refreshSchedule(currentDate);
+      setError(deleteError instanceof Error ? deleteError.message : '删除事件失败');
     } finally {
       setEventMutating(event.id, false);
     }
@@ -732,13 +776,19 @@ export default function useScheduleEvents() {
     const fallbackStart = getValidDate(event.start_time) ?? new Date(targetDate);
     const fallbackEnd = getValidDate(event.end_time) ?? new Date(fallbackStart.getTime() + DEFAULT_EVENT_DURATION_MS);
     const nextStartDate = buildDateWithTime(targetDate, startTime, fallbackStart) ?? new Date(fallbackStart);
-    let nextEndDate = buildDateWithTime(targetDate, endTime, fallbackEnd) ?? new Date(fallbackEnd);
+    const nextEndDate = buildDateWithTime(targetDate, endTime, fallbackEnd) ?? new Date(fallbackEnd);
 
     if (nextEndDate.getTime() <= nextStartDate.getTime()) {
-      nextEndDate = new Date(nextStartDate.getTime() + MIN_EVENT_DURATION_MS);
+      setError('结束时间须晚于开始时间，请调整起止时间。');
+      return false;
+    }
+    const conflict = findConflict(events, nextStartDate, nextEndDate, event.id);
+    if (conflict) {
+      setError(`与「${conflict.title}」时间冲突，已保留原安排。`);
+      return false;
     }
 
-    await persistEventUpdate(
+    return persistEventUpdate(
       event,
       {
         start_time: formatScheduleTime(nextStartDate),
@@ -766,32 +816,37 @@ export default function useScheduleEvents() {
   };
 
   return {
+    busy,
+    requestedEvent: eventParam,
+    planning,
+    handleBudgetChange,
+    handleFixBlocks,
     clearError,
     composerPeriod,
-    continuationNotice,
-    dismissContinuationNotice: () => setContinuationNotice(null),
     createCustomEvent,
     createTaskEvent,
+    previewTaskSlot,
     currentDate,
     error,
-    eventStats,
     events,
     expandedPeriods,
     groupedEvents,
-    handleContinueEvent,
     handleDateChange,
     handleDeleteEvent,
     handleEditEvent,
-    handleFinishSegment,
     handleGenerateDaily,
     handleMoveStep,
-    handlePauseEvent,
+    handleReschedule,
     handleStatusToggle,
     handleTimeChange,
     handleToggleComposer,
     handleToggleExpand,
     isEventMutating,
     loading,
+    generating,
+    preference,
+    placementNotice,
+    dismissPlacementNotice: () => setPlacementNotice(''),
     phaseCompletedNotice,
     dismissPhaseCompletedNotice: () => setPhaseCompletedNotice(null),
     schedulingSummary,

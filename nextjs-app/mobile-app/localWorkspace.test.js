@@ -7,7 +7,9 @@ import {
   clearBinding, getBinding, getDeviceConflicts, mergeSyncResponse, resolveDeviceConflict,
   saveBinding, startDeviceSync, triggerDeviceSyncNow,
 } from './deviceSync';
-import { emptyWorkspace, exportSavedWorkspace, importSavedWorkspace, transactWorkspace } from './workspace';
+import { emptyWorkspace, exportSavedWorkspace, importSavedWorkspace, transactWorkspace, workspaceTables } from './workspace';
+
+const emptyRecords = () => Object.fromEntries([...workspaceTables, 'preferences'].map((table) => [table, []]));
 
 const resetWorkspace = () => transactWorkspace(
   (db) => Object.assign(db, emptyWorkspace()),
@@ -16,12 +18,154 @@ const resetWorkspace = () => transactWorkspace(
 
 beforeEach(resetWorkspace);
 
+it('replans from explicit remaining work offline and fixes the first segment atomically without changing the weekly template', async () => {
+  const api = createDeviceRequest();
+  const day = '2026-12-14';
+  const send = (url, method, body) => api(url, { method, body: JSON.stringify(body) });
+  const inspect = () => api('/schedules/planning', { params: { from_date: day } });
+  await transactWorkspace((db) => {
+    db.projects.push({ id: 5, name: '报告', status: 'in_progress', end_date: day });
+    db.tasks.push({ id: 10, project_id: 5, title: '整理提纲', estimated_hours: 2, remaining_minutes: 60, status: 'pending' });
+    db.events.push({
+      id: 99, title: '准备材料', source_type: 'task', source_id: 10, status: 'completed',
+      start_time: '2026-12-12T14:00:00', end_time: '2026-12-12T16:00:00',
+      work_log: { completion: 'segment', elapsed_seconds: 3600, planned_seconds: 7200 },
+    });
+  }, { write: true, trackChanges: false });
+  const target = '/schedules/capacity/' + day;
+  const budget = { start_time: '19:30', end_time: '21:30', max_daily_hours: 1.5 };
+  const result = await send(target, 'PUT', { budget });
+  expect(result.data.date_overrides[day]).toEqual(budget);
+  expect(result.data.work_slots[0].start_time).toBe('09:00');
+  expect((await inspect()).data.tasks[0].previous_seconds).toBe(3600);
+  const block = { source_id: 10, source_type: 'task', start_time: day + 'T19:30:00', end_time: day + 'T20:30:00' };
+  const fix = (...blocks) => send('/schedules/placements', 'POST', {
+    schedule_date: day, not_before: day + 'T10:00:00', blocks, include_habits: true,
+  });
+  expect((await fix(block, block)).error).toBeTruthy();
+  expect((await inspect()).data.events).toEqual([]);
+  expect((await fix(block)).data.events[0]).toMatchObject({ ...block, title: '整理提纲', is_flexible: false });
+  expect((await fix(block)).error).toBeTruthy();
+  expect((await send(target, 'PUT', { budget: null })).data.date_overrides).toEqual({});
+  expect((await inspect()).data.events).toHaveLength(1);
+  const fixed = (await inspect()).data.events[0];
+  expect((await api('/schedules/events/' + fixed.id, { method: 'DELETE', params: { only_unstarted: true } })).error).toBeFalsy();
+  const after = (await inspect()).data;
+  expect(after.events).toHaveLength(0);
+  expect(after.tasks[0].previous_seconds).toBe(3600);
+});
+
+it('validates offline placements against the concrete tasks and minutes selected for today', async () => {
+  const api = createDeviceRequest();
+  const day = '2026-12-14';
+  await transactWorkspace((db) => {
+    db.projects.push({ id: 5, name: '报告', status: 'in_progress', end_date: day });
+    db.tasks.push(
+      { id: 10, project_id: 5, title: '整理提纲', estimated_hours: 2, status: 'pending' },
+      { id: 11, project_id: 5, title: '校对图表', estimated_hours: 2, status: 'pending' },
+    );
+  }, { write: true, trackChanges: false });
+  const block = { source_id: 11, source_type: 'task', start_time: day + 'T09:00:00', end_time: day + 'T09:45:00' };
+  const fix = (today_tasks) => api('/schedules/placements', { method: 'POST', body: JSON.stringify({
+    schedule_date: day, not_before: day + 'T09:00:00', blocks: [block], today_tasks,
+  }) });
+  expect((await fix([])).error).toBeTruthy();
+  expect((await fix([{ key: 'task:11', minutes: 30 }])).error).toBeTruthy();
+  const result = await fix([{ key: 'task:11', minutes: 45 }]);
+  expect(result.data.events).toMatchObject([{ ...block, title: '校对图表', is_flexible: false }]);
+});
+
+it('uses project milestones and rechecks the selected destination when fixing a route offline', async () => {
+  const api = createDeviceRequest();
+  const day = '2026-12-23';
+  await transactWorkspace((db) => {
+    db.projects.push({ id: 5, name: '报告', status: 'in_progress', end_date: '2026-12-25' });
+    db.phases.push(
+      { id: 1, project_id: 5, title: '大纲', deliverable: '可讨论的提纲', is_expanded: true, order: 1 },
+      { id: 2, project_id: 5, title: '定稿', is_expanded: false, order: 2 },
+    );
+    db.tasks.push({ id: 10, project_id: 5, phase_id: 1, title: '整理提纲', estimated_hours: 6, status: 'pending' });
+  }, { write: true, trackChanges: false });
+  const snapshot = await api('/schedules/planning', { params: { from_date: day } });
+  expect(snapshot.data.tasks[0]).toMatchObject({
+    phase_id: 1, phase_order: 1, phase_title: '大纲', phase_deliverable: '可讨论的提纲', project_has_outline: true,
+  });
+  const block = { source_id: 10, source_type: 'task', start_time: day + 'T09:00:00', end_time: day + 'T12:00:00' };
+  const fix = (phaseId) => api('/schedules/placements', { method: 'POST', body: JSON.stringify({
+    schedule_date: day, not_before: day + 'T09:00:00', blocks: [block], today_route: { kind: 'goal', ids: [5], phaseId },
+  }) });
+  expect((await fix(2)).error).toBeTruthy();
+  expect((await fix(1)).data.events).toMatchObject([{ ...block, title: '整理提纲', is_flexible: false }]);
+});
+
+it('edits and deletes fragments offline with version checks and a queued deletion', async () => {
+  const api = createDeviceRequest();
+  const row = { id: 37, content: '第一版', summary: '读书', tags: ['阅读'], updated_at: '2026-12-03T00:00:00' };
+  const key = 'inspirations/37';
+  const records = emptyRecords();
+  records.inspirations.push({ value: row, version: 'v1' });
+  await transactWorkspace((db) => mergeSyncResponse(db, [], { records, conflicts: [], accepted: [] }),
+    { write: true, trackChanges: false });
+  const patch = (changes) => api('/inspirations/37', {
+    method: 'PATCH', params: { expected_updated_at: row.updated_at }, body: JSON.stringify(changes),
+  });
+  for (const invalid of [{ content: '  ' }, { content: 'x'.repeat(4001) }, { summary: '' }, { user_id: 3 }]) {
+    expect((await patch(invalid)).error).toBeTruthy();
+  }
+  const edited = await patch({ content: '  第二版\n下一行 ' });
+  expect(edited.data).toMatchObject({ content: '第二版\n下一行', summary: '读书', tags: ['阅读'] });
+  expect((await patch({ content: '其他修改' })).error).toMatch(/已在其他地方修改/);
+  expect((await api('/inspirations/37', {
+    method: 'DELETE', params: { expected_updated_at: row.updated_at },
+  })).error).toMatch(/已在其他地方修改/);
+  expect((await api('/inspirations?status=organized&query=第二版')).data.items).toEqual([edited.data]);
+  const op = await transactWorkspace((db) => db.pending[key]);
+  expect(op).toMatchObject({ version: 'v1', value: edited.data });
+  const result = await api('/inspirations/37', {
+    method: 'DELETE', params: { expected_updated_at: edited.data.updated_at },
+  });
+  expect(result).toEqual({ data: null, error: null });
+  expect((await api('/inspirations?status=all')).data.items).toEqual([]);
+  expect(await transactWorkspace((db) => db.pending[key])).toMatchObject({ version: 'v1', value: null });
+  // An acknowledgement for the in-flight edit must not resurrect the deleted row.
+  records.inspirations = [{ value: edited.data, version: 'v2' }];
+  await transactWorkspace((db) => mergeSyncResponse(db, [op], { records, conflicts: [], accepted: [key] }),
+    { write: true, trackChanges: false });
+  expect(await transactWorkspace((db) => db.pending[key])).toMatchObject({ version: 'v2', value: null });
+  expect((await exportSavedWorkspace()).records.inspirations).toEqual([]);
+});
+
 function seedPendingRows(table, rows) {
   return transactWorkspace((db, recordChange) => {
     db[table] = rows;
     for (const row of rows) recordChange(table, row.id, row);
   }, { write: true });
 }
+
+it('fills only remaining gaps offline, respecting breaks, daily limits and existing plans', async () => {
+  const workspace = emptyWorkspace();
+  const api = createDeviceRequest(async (operation) => operation(workspace));
+  const day = '2030-01-01';
+  const at = (clock) => `${day}T${clock}:00`;
+  workspace.projects.push({ id: 1, name: '资料', status: 'in_progress' });
+  workspace.tasks.push(
+    { id: 1, project_id: 1, title: '长任务', status: 'pending', estimated_hours: 4 },
+    { id: 2, project_id: 1, title: '小任务', status: 'pending', estimated_hours: 0.5 },
+  );
+  workspace.preferences = { daily_preferences: [{
+    day_of_week: 2, is_workday: true, max_daily_hours: 1,
+    work_slots: [{ start_time: '09:00', end_time: '18:00' }],
+    break_slots: [{ start_time: '15:30', end_time: '17:30' }],
+  }] };
+  workspace.habits.push({ id: 1, name: '晨读', repeat_days: ['Tue'], start_time: '09:00', end_time: '10:00' });
+  workspace.events.push({ id: 3, title: '会议', status: 'pending', start_time: at('15:00'), end_time: at('15:30') });
+  const generate = () => api('/schedules/daily', { method: 'POST', params: { schedule_date: day, not_before: at('14:00') } });
+  const result = await generate();
+  expect(result.data.events.map((event) => event.title)).toEqual(['长任务', '会议']);
+  expect(result.data.events[0]).toMatchObject({ start_time: at('14:00'), end_time: at('15:00') });
+  expect(result.data.scheduling_summary.unscheduled[0]).toMatchObject({ title: '小任务', reason: '剩余工作时间不足' });
+  expect((await generate()).data.scheduling_summary.scheduled_count).toBe(0);
+});
 
 it('creates, schedules and completes tasks and stores only captured inspirations', async () => {
   const workspace = emptyWorkspace();
@@ -38,16 +182,15 @@ it('creates, schedules and completes tasks and stores only captured inspirations
   const schedule = await submit('/schedules/daily', {}, { schedule_date: day });
   expect(schedule.events.map(({ title }) => title)).toEqual(['阅读', '列提纲']);
   expect(new Date(schedule.events[1].start_time).getMinutes()).toBe(30);
-  const timed = await submit(`/schedules/tasks/${task.id}/timers`, {}, { action: 'start', source_type: 'task' });
-  expect(timed.actual_start_time).toBeTruthy();
-  await submit(`/schedules/tasks/${task.id}/timers`, {}, { action: 'stop', source_type: 'task' });
+  await submit('/schedules/progress', { action: 'complete', source_type: 'task', source_id: task.id, event_id: schedule.events[1].id });
+  expect(workspace.events[1]).toMatchObject({ status: 'completed', actual_start_time: null, actual_end_time: null });
   expect((await api(`/projects/${project.id}`)).data.progress).toBe(100);
   expect((await api('/inspirations')).data.items).toEqual([]);
   await submit('/inspirations', { content: '记录原话\n保留换行' });
   expect((await api('/inspirations')).data.items[0].content).toBe('记录原话\n保留换行');
 });
 
-it('keeps a booked mobile task on its planned day and targets the selected event when timing', async () => {
+it('keeps a booked mobile task on its planned day and targets the selected event when completing', async () => {
   const workspace = emptyWorkspace();
   const api = createDeviceRequest(async (operation) => operation(workspace));
   const write = (path, body, params) => api(path, { method: 'POST', body: JSON.stringify(body), params });
@@ -69,15 +212,15 @@ it('keeps a booked mobile task on its planned day and targets the selected event
   expect(tasks[0].subtasks[0].next_schedule).toMatchObject({ id: original.id, start_time: `${date}T17:30:00` });
 
   workspace.events.push({ ...duplicate, id: 80, status: 'pending' });
-  const timer = `/schedules/tasks/${child.id}/timers`;
-  const params = { source_type: 'subtask', event_id: 80 };
-  expect((await write(timer, {}, { ...params, action: 'start' })).data.id).toBe(80);
+  const params = { action: 'complete', source_type: 'subtask', source_id: child.id, event_id: 80 };
+  expect((await write('/schedules/progress', { ...params, source_id: child.id + 1 })).error).toBeTruthy();
   expect((await api(`/schedules/events/${original.id}`)).data.status).toBe('pending');
-  expect((await write(timer, {}, { ...params, action: 'stop' })).data.event_status).toBe('completed');
+  expect((await write('/schedules/progress', params)).data.event_id).toBe(80);
+  expect((await api(`/schedules/events/${original.id}`)).data.status).toBe('completed');
   expect((await api(`/projects/${project.id}`)).data.progress).toBe(100);
 });
 
-it('records early and late device work, leaves a task open between segments and reuses a continuation', async () => {
+it('keeps archived work, explicitly revises remaining work, and completes a proposal offline', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
     const workspace = emptyWorkspace();
@@ -97,25 +240,27 @@ it('records early and late device work, leaves a task open between segments and 
       start_time: `${day}T09:00:00`, end_time: `${day}T09:50:00`,
     });
     const meeting = await submit('/schedules/events', { title: '会议', start_time: `${day}T10:40:00`, end_time: `${day}T11:30:00` });
-    const timer = (eventId, action, at) => {
-      clock(at);
-      return submit(`/schedules/tasks/${task.id}/timers`, {}, { event_id: eventId, action, source_type: 'task' });
-    };
-    await timer(first.id, 'start', '09:00');
-    await timer(first.id, 'pause', '09:20');
-    await timer(first.id, 'start', '09:40');
-    const ended = await timer(first.id, 'finish_segment', '10:30');
-    expect(ended.work_log).toMatchObject({ planned_seconds: 3000, elapsed_seconds: 4200, completion: 'segment' });
-    expect((await api(`/tasks/${task.id}`)).data.status).toBe('in_progress');
-    const continueFrom = `/schedules/events/${first.id}/continue`;
-    const second = await submit(continueFrom, { not_before: `${day}T10:30:00` });
-    expect(second.start_time).toBe(`${day}T11:45:00`);
-    expect((await submit(continueFrom, { not_before: `${day}T10:31:00` })).id).toBe(second.id);
+    const source = { source_type: 'task', source_id: task.id };
+    const event = workspace.events.find((item) => item.id === first.id);
+    event.work_log = { elapsed_seconds: 120, resumed_at: '2020-01-01T09:00:00Z', planned_seconds: 3000 };
+    event.status = 'in_progress';
+    await submit('/schedules/progress', { ...source, event_id: first.id, action: 'remaining', remaining_minutes: 40 });
+    expect(event.work_log).toMatchObject({ completion: 'segment', elapsed_seconds: 120, resumed_at: null });
+    const inspect = () => api('/schedules/planning', { params: { from_date: day } });
+    expect((await inspect()).data.tasks[0]).toMatchObject({ estimated_hours: 1, remaining_minutes: 40 });
+    const suggestion = { ...source, start_time: day + 'T10:00:00', end_time: day + 'T10:40:00' };
+    const until = day + 'T11:30:00';
+    await submit('/schedules/progress', { ...suggestion, action: 'defer', defer_until: until });
+    expect((await inspect()).data.tasks[0]).toMatchObject({ defer_until: until, remaining_minutes: 40 });
+    expect(workspace.events).toHaveLength(2);
+    const result = await submit('/schedules/progress', {
+      ...source, action: 'complete', start_time: until, end_time: day + 'T12:10:00',
+    });
+    expect((await inspect()).data.tasks).toEqual([]);
+    expect(workspace.events.find((item) => item.id === result.event_id)).toMatchObject({
+      actual_start_time: null, actual_end_time: null, status: 'completed',
+    });
     expect((await api(`/schedules/events/${meeting.id}`)).data).toEqual(meeting);
-    await timer(second.id, 'start', '11:45');
-    const finished = await timer(second.id, 'stop', '11:55');
-    expect(finished.work_log).toMatchObject({ planned_seconds: 900, elapsed_seconds: 600, completion: 'task' });
-    expect((await api(`/tasks/${task.id}`)).data.status).toBe('completed');
   } finally {
     vi.useRealTimers();
   }
@@ -201,6 +346,22 @@ it('exports every saved table and restores the JSON in an empty IndexedDB worksp
   ]);
 });
 
+it('retains cloud work slots and other preferences when changing one setting offline', async () => {
+  const day = { day_of_week: 3, is_workday: true, work_slots: [{ start_time: '10:00', end_time: '12:00' }] };
+  await transactWorkspace((db) => {
+    db.preferences = { id: 1, daily_preferences: [day], auto_schedule_enabled: false };
+    db.versions['preferences/1'] = 'cloud-base';
+  }, { write: true, trackChanges: false });
+  const api = createDeviceRequest();
+  expect((await api('/user-preferences-v2')).data.daily_preferences).toHaveLength(7);
+  const result = await api('/user-preferences-v2', { method: 'PUT', body: JSON.stringify({ default_task_duration: 2 }) });
+  expect(result.data.auto_schedule_enabled).toBe(false);
+  expect(result.data.daily_preferences[2]).toEqual(day);
+  const change = await transactWorkspace((db) => db.pending['preferences/1']);
+  expect(change.version).toBe('cloud-base');
+  expect(change.value).toEqual(result.data);
+});
+
 it('clears the saved binding and active endpoints so another server can be bound', () => {
   const first = saveBinding({
     apiUrl: 'https://workspace.example.com/', assistantUrl: 'https://assistant.example.com', passcode: '  口令  ',
@@ -268,7 +429,7 @@ it('describes local conflict records and resolves them to the selected versions'
 it('queues a manual sync during an active request and holds unresolved changes for confirmation', async () => {
   await seedPendingRows('tasks', [{ id: 1, title: '本机任务' }]);
   await transactWorkspace((db) => { db.conflicts = ['tasks/1']; }, { write: true, trackChanges: false });
-  const response = { ok: true, json: async () => ({ accepted: [], conflicts: [], records: {} }) };
+  const response = { ok: true, json: async () => ({ accepted: [], conflicts: [], records: emptyRecords() }) };
   let respond;
   const fetch = vi.fn()
     .mockImplementationOnce(() => new Promise((resolve) => { respond = resolve; }))
@@ -294,7 +455,7 @@ it('queues a manual sync during an active request and holds unresolved changes f
 
 it('keeps the revision stable when an idle sync returns the same remote data', async () => {
   const response = { accepted: [], conflicts: [], records: {
-    projects: [{ value: { id: 1, name: '远端项目' }, version: 'v1' }],
+    ...emptyRecords(), projects: [{ value: { id: 1, name: '远端项目' }, version: '1'.repeat(64) }],
   } };
   const fetch = vi.fn().mockImplementation(async () => ({ ok: true, json: async () => response }));
   vi.stubGlobal('fetch', fetch);
@@ -321,7 +482,66 @@ it('keeps the revision stable when an idle sync returns the same remote data', a
   }
 });
 
-it.each(['task', 'subtask'])('pauses and resumes a linked %s timer in the local workspace', async (sourceType) => {
+it('keeps an offline edit based on the original version across a concurrent pull', async () => {
+  await transactWorkspace((db, recordChange) => {
+    db.versions['tasks/2'] = 'original';
+    db.tasks = [{ id: 2, title: '离线 1' }];
+    recordChange('tasks', 2, db.tasks[0]);
+    mergeSyncResponse(db, [], {
+      accepted: [], conflicts: [],
+      records: { tasks: [{ value: { id: 2, title: '另一端' }, version: 'new' }] },
+    });
+  }, { write: true });
+  await seedPendingRows('tasks', [{ id: 2, title: '离线 2' }]);
+  expect(await transactWorkspace((db) => db.pending['tasks/2'].version)).toBe('original');
+});
+
+it('drains multiple batches in dependency order without waiting for a timer', async () => {
+  await seedPendingRows('events', [{ id: 1, source_type: 'habit', source_id: 8 }]);
+  await seedPendingRows('tasks', Array.from({ length: 249 }, (_, i) => ({ id: i + 1, title: 'task' })));
+  await seedPendingRows('habits', [{ id: 8, name: '阅读' }]);
+  const records = emptyRecords();
+  const batches = [];
+  vi.stubGlobal('fetch', vi.fn(async (_, options) => {
+    const { changes } = JSON.parse(options.body);
+    batches.push(changes.map(({ table }) => table));
+    for (const { table, value } of changes) records[table].push({ value, version: 'a'.repeat(64) });
+    return Response.json({ records, accepted: changes.map(({ table, id }) => `${table}/${id}`), conflicts: [] });
+  }));
+  const onStatus = vi.fn();
+  const stop = startDeviceSync({ apiUrl: 'https://workspace.example.com', passcode: 'test' }, onStatus);
+  try {
+    await vi.waitFor(() => expect(onStatus).toHaveBeenLastCalledWith('跨端已同步'));
+    expect(batches.map((batch) => batch.length)).toEqual([250, 1]);
+    expect(batches[0].at(-1)).toBe('habits');
+    expect(batches[1]).toEqual(['events']);
+    expect(await transactWorkspace((db) => db.pending)).toEqual({});
+  } finally {
+    stop();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps saved records and pending edits when a response omits a table', async () => {
+  await transactWorkspace((db) => { db.projects = [{ id: 1, name: '已同步的项目' }]; }, { write: true, trackChanges: false });
+  await seedPendingRows('events', [{ id: 3, title: '待同步' }]);
+  const records = emptyRecords();
+  delete records.projects;
+  vi.stubGlobal('fetch', async () => Response.json({ accepted: ['events/3'], conflicts: [], records }));
+  const onStatus = vi.fn();
+  const stop = startDeviceSync({ apiUrl: 'https://workspace.example.com', passcode: 'test' }, onStatus);
+  try {
+    await vi.waitFor(() => expect(onStatus).toHaveBeenLastCalledWith('已保存在本机'));
+    const db = await transactWorkspace((workspace) => workspace);
+    expect(db.projects[0].name).toBe('已同步的项目');
+    expect(db.pending['events/3'].value.title).toBe('待同步');
+  } finally {
+    stop();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(['task', 'subtask'])('releases only the deferred %s and preserves its estimate offline', async (sourceType) => {
   const workspace = emptyWorkspace();
   const api = createDeviceRequest(async (operation) => operation(workspace));
   const project = (await api('/projects', {
@@ -346,37 +566,16 @@ it.each(['task', 'subtask'])('pauses and resumes a linked %s timer in the local 
       end_time: '2026-12-02T10:00:00',
     }),
   })).data;
-  const timer = (action) => api(`/schedules/tasks/${source.id}/timers`, {
-    method: 'POST',
-    params: { action, source_type: sourceType },
+  const until = '2026-12-02T10:30:00';
+  const progress = { source_type: sourceType, source_id: source.id, action: 'defer', event_id: event.id, defer_until: until };
+  const send = () => api('/schedules/progress', { method: 'POST', body: JSON.stringify(progress) });
+  expect((await send()).error).toBeNull();
+  expect((await send()).error).toBeTruthy();
+  expect((await api(`/${sourceType}s/${source.id}`)).data).toMatchObject({
+    status: 'pending', defer_until: until, estimated_hours: 1,
   });
-
-  const started = await timer('start');
-  expect(started.data.event_status).toBe('in_progress');
-  const originalStart = '2026-12-02T09:05:00.000Z';
-  const storedEvent = workspace.events.find(({ id }) => id === event.id);
-  storedEvent.actual_start_time = originalStart;
-  storedEvent.actual_end_time = '2026-12-02T09:10:00.000Z';
-
-  const paused = await timer('pause');
-  expect(paused.error).toBeNull();
-  expect(paused.data).toMatchObject({
-    event_status: 'pending',
-    actual_start_time: originalStart,
-    actual_end_time: null,
-  });
-  expect(workspace.events.find(({ id }) => id === event.id)).toMatchObject({
-    status: 'pending',
-    actual_end_time: null,
-  });
-  expect((await api(`/${sourceType}s/${source.id}`)).data.status).toBe('pending');
-
-  const resumed = await timer('start');
-  expect(resumed.data).toMatchObject({
-    event_status: 'in_progress',
-    actual_start_time: originalStart,
-    actual_end_time: null,
-  });
+  expect((await api(`/schedules/events/${event.id}`)).data.status).toBe('canceled');
+  expect(workspace.tasks[0].status).toBe('pending');
 });
 
 it('excludes archived projects from unscheduled tasks and cleans events on project delete', async () => {

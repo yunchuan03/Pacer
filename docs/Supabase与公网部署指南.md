@@ -60,11 +60,18 @@ Supabase PostgreSQL（Session Pooler :5432 或直连）
 
 4. **无需手动建表或创建 ENUM 类型**：
    - 后端所有模型枚举均采用 `native_enum=False`（普通 VARCHAR + 约束），与 SQLite / PostgreSQL 双方言兼容，不会在 PG 中创建原生 ENUM 类型；
-   - 首次启动时 `initialize_database()` 自动建表、创建默认用户（ID=1），并在配有 API Key 时写入默认激活 AI 配置；
+   - 首次启动时 `initialize_database()` 自动建表、创建默认用户（ID=1）。PostgreSQL 默认不从环境变量复制 AI 密钥。若要将模型配置单独保存在运行 FastAPI 的设备上，设置 `AITASK_LOCAL_AI_CONFIG_PATH=data/pacer-models.db`。只有明确希望把环境变量中的 AI 配置初始化到云端时，才留空本机路径并设置 `AITASK_SEED_POSTGRES_AI_CONFIG=true`。
    - 非 SQLite 连接自动启用 `pool_pre_ping=True` 与 `pool_recycle=300`，可自动剔除被 Supabase 断开的空闲连接。
    - PostgreSQL 自举时会在 AItask 表上启用行级安全（RLS）。桌面端 FastAPI 使用 Connect 面板提供的表所有者连接串。只使用桌面端时可以关闭 Data API。使用 Android 直连同步时，按[手机同步配置](./Android打包与双端同步指南.md#手机同步配置)启用专用 `pacer_sync` 接口。[Supabase Data API 安全指南](https://supabase.com/docs/guides/database/secure-data)
 
-自动建表会为新数据库初始化工作台。原有 SQLite 项目、日程和配置需要单独迁移。
+自动建表会为新数据库初始化工作台。原有 SQLite 数据需要单独迁移。复制前暂停旧库写入，确认目标工作区为空，按依赖顺序保留原 ID 导入，校准 PostgreSQL 自增序列并核对数据。原库保留作快照，切换后不会继续接收云端写入。
+
+### 桌面 Web 与离线 Android 共用云库
+
+- 在 `backend/.env.local` 中设置 `AITASK_DATABASE_URL` 与 `AITASK_ACCESS_PASSCODE`，在 `nextjs-app/.env.local` 设置同一访问口令。后端按 `backend/.env`、`backend/.env.local`、进程环境变量的顺序覆盖配置。Docker Compose 从仓库根目录的 `.env` 读取变量。
+- 可按 [Supabase 的 SSL 连接说明](https://supabase.com/docs/guides/database/connecting-to-postgres#ssl)下载数据库根证书。使用 `sslmode=verify-full` 时，同时设置 `sslrootcert` 指向证书文件。若证书放在 `backend/data/supabase-ca.pem`，源码启动使用本机绝对路径，Compose 使用挂载后的 `/app/data/supabase-ca.pem`。
+- 安装[全部手机同步迁移并关联 Auth 账号](./Android打包与双端同步指南.md#手机同步配置)。Web 的工作区访问口令和 Android 的应用账号密码分别设置。只使用离线版 APK 时，无需将桌面后端开放到公网。
+- 可先在一端新建一条测试灵感，在另一端刷新并编辑，再回到原端确认变化。核对任务状态、剩余分钟数、推迟时间及历史工时，检查待确认冲突。Android 的 AI 对话、模型密钥和未发送草稿留在设备上。
 
 ---
 
@@ -82,7 +89,8 @@ AITASK_ACCESS_PASSCODE=your_strong_passcode_here
 # ③ CORS：填前端正式域名，JSON 数组、带协议头、末尾不带斜杠
 AITASK_CORS_ORIGINS=["https://your-app.vercel.app"]
 
-# ④ 任意 OpenAI 兼容接口密钥（也可留空后在前端「设置 → AI 模型配置」中填写）
+# ④ 可选。若要让下方模型密钥和后续设置变更只写入本机，使用持久化的本机路径
+AITASK_LOCAL_AI_CONFIG_PATH=data/pacer-models.db
 AITASK_OPENAI_API_KEY=your_api_key_here
 AITASK_OPENAI_API_BASE_URL=https://api.openai.com/v1
 AITASK_OPENAI_MODEL=gpt-4o-mini
@@ -117,7 +125,7 @@ docker run -d --name aitask-backend --network aitask -p 127.0.0.1:8000:8000 \
   --env-file ./backend/.env aitask-backend
 ```
 
-> 使用云端数据库后不再需要挂载 `./backend/data` 卷（该卷仅用于本地 SQLite 持久化）。
+> 如果启用了本机模型配置或使用挂载的根证书，保留 `./backend/data:/app/data` 数据卷。单独运行容器时给上述命令加上 `-v "$PWD/backend/data:/app/data"`。
 > 用 Nginx 或 Caddy 为前端和后端分别提供 HTTPS。上面的容器端口只绑定到宿主机回环地址，供同机反向代理转发。
 
 ---
@@ -224,7 +232,7 @@ Compose 将同一个口令传给两个服务，服务端内网地址为 `http://
 | 浏览器控制台 CORS 报错、请求被浏览器拦截 | 后端 `AITASK_CORS_ORIGINS` 未包含前端正式域名。必须为 JSON 数组、带 `https://` 协议头、末尾不带斜杠，如 `["https://your-app.vercel.app"]`；改动后重启后端。401 响应同样携带 CORS 头，前端才能识别并弹出解锁页。 |
 | 前端所有请求 401、解锁页输入口令仍无效 | 前后端口令不一致（注意首尾空格会被剔除）；或浏览器缓存了旧口令，清除站点存储后重新解锁。 |
 | AI 对话报「获取激活 AI 配置失败 (HTTP 401)」 | Pi-Kernel 服务端 401：Next.js 部署环境缺少 `AITASK_ACCESS_PASSCODE`，或与后端值不一致。该变量仅服务端读取，配置后需重启/重新部署前端。 |
-| AI 对话报「未找到激活的 AI 配置」(404) | 云端是新数据库，尚无 AI 配置。在前端「设置 → AI 模型配置」新建并激活一条配置，或在后端 env 配置 `AITASK_OPENAI_API_KEY` 后重启（首次自举会写入默认配置）。 |
+| AI 对话报「未找到激活的 AI 配置」(404) | 先检查 `AITASK_LOCAL_AI_CONFIG_PATH` 和对应的数据卷。若希望密钥留在本机，先指定此路径再重启后端，随后在「设置 → AI 模型配置」中创建并激活配置。 |
 | Pi-Kernel 请求打到了 127.0.0.1 导致失败 | 托管平台未配置 `BACKEND_INTERNAL_URL`，兜底值指向本机。将其设为后端公网地址（或 Docker 内网地址）。 |
 | 改了 `NEXT_PUBLIC_API_URL` 但浏览器仍请求旧地址 | 该变量构建时内联，Vercel 需 Redeploy，Docker 需重新 build 镜像。 |
 | PWA 无法安装 / 添加到主屏幕失败 | PWA 要求 HTTPS（localhost 除外）。确认前端通过 HTTPS 域名访问，`/manifest.json` 可正常加载。 |
@@ -234,5 +242,5 @@ Compose 将同一个口令传给两个服务，服务端内网地址为 `http://
 ## 安全提醒
 
 - 口令请使用足够长度的随机字符串（建议 ≥ 16 位），前后端与 Next.js 服务端三处保持一致；
-- `backend/.env`、`nextjs-app/.env.local` 均已被 `.gitignore` 忽略，切勿提交真实口令、数据库密码或 API Key；
+- 仓库根目录、后端、前端和手机工作台的本机环境文件均已被 `.gitignore` 忽略，切勿提交真实口令、数据库密码、含密钥的 SQLite 文件或 API Key；
 - 更换口令后需同步更新后端、Next.js 服务端两处环境变量，并在浏览器端重新解锁。

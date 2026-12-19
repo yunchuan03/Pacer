@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { addDays, format } from 'date-fns';
 import { ModalProvider } from '@/context/ModalContext';
@@ -28,7 +28,7 @@ import {
 import { deleteTask, getTasks, updateTask } from '@/services/taskService';
 import {
   getDailySchedule,
-  manageTaskTimer,
+  updateTaskProgress,
   updateScheduleEvent,
   updateScheduleSubtaskStatus,
 } from '@/services/scheduleApi';
@@ -102,9 +102,11 @@ vi.mock('@/services/taskService', () => ({
 }));
 
 vi.mock('@/services/scheduleApi', () => ({
+  getPlanningInputs: vi.fn().mockResolvedValue({ data: null, error: null }),
+  getDayPreference: vi.fn().mockResolvedValue({ data: null, error: null }),
   getDailySchedule: vi.fn().mockResolvedValue({ data: [], error: null }),
   createScheduleEvent: vi.fn().mockResolvedValue({ data: { id: 10 }, error: null }),
-  manageTaskTimer: vi.fn(),
+  updateTaskProgress: vi.fn(),
   updateScheduleEvent: vi.fn(),
   updateScheduleSubtaskStatus: vi.fn(),
 }));
@@ -122,6 +124,7 @@ async function renderMobileSchedule(events) {
 }
 
 describe('Independent Mobile UI (/m/*)', () => {
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
@@ -313,7 +316,8 @@ describe('Independent Mobile UI (/m/*)', () => {
     expect(screen.getByText('本地数据备份')).toBeVisible();
   });
 
-  it('MobileTodayView shows focus stopwatch card, project task suggestions, fixes event delete, and schedules via bottom sheet', async () => {
+  it('shows one focus item and defers project suggestions and editing until requested', async () => {
+    vi.setSystemTime(new Date('2026-11-29T09:05:00'));
     const handleStatusToggle = vi.fn();
     const handleDeleteEvent = vi.fn();
     const createTaskEvent = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
@@ -332,7 +336,7 @@ describe('Independent Mobile UI (/m/*)', () => {
       clearError: vi.fn(),
       createCustomEvent: vi.fn().mockResolvedValue(true),
       createTaskEvent,
-      currentDate: new Date(2026, 10, 29),
+      currentDate: new Date(),
       error: '',
       events: [activeEvent],
       groupedEvents: { 上午: [activeEvent], 下午: [], 晚上: [], 待安排: [] },
@@ -363,18 +367,23 @@ describe('Independent Mobile UI (/m/*)', () => {
     // 速记已升级为底部主 Tab，今日页不再保留重复的跳转入口
     expect(screen.queryByRole('link', { name: '记一条灵感' })).not.toBeInTheDocument();
 
-    expect(screen.getByText('正在专注计时')).toBeInTheDocument();
-    expect(screen.getByText('来自项目的待排任务')).toBeInTheDocument();
-    expect(screen.getByText('逾期回流')).toBeInTheDocument();
+    expect(screen.getByText('现在')).toBeInTheDocument();
+    expect(screen.queryByText('来自项目的待排任务')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /从任务库添加/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /删除「/ })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: '完成打卡' }));
-    expect(handleStatusToggle).toHaveBeenCalledWith(activeEvent);
+    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    expect(handleStatusToggle).toHaveBeenCalledWith(activeEvent, expect.objectContaining({ action: 'complete' }));
 
     // 验证删除日程传递的是完整事件对象而非裸 ID
+    fireEvent.click(screen.getByRole('button', { name: '全天' }));
+    fireEvent.click(screen.getByRole('button', { name: '查看「完成 Android 双端同步」' }));
     fireEvent.click(screen.getByRole('button', { name: '删除「完成 Android 双端同步」' }));
     expect(handleDeleteEvent).toHaveBeenCalledWith(activeEvent);
 
+    fireEvent.click(screen.getByRole('button', { name: '添加日程' }));
     fireEvent.click(screen.getByRole('button', { name: /从任务库添加/ }));
+    expect(screen.getByText('逾期回流')).toBeInTheDocument();
     expect((await screen.findAllByText('配置 Capacitor Android')).length).toBeGreaterThanOrEqual(1);
 
     fireEvent.click(screen.getByRole('button', { name: /^加入/ }));
@@ -387,7 +396,7 @@ describe('Independent Mobile UI (/m/*)', () => {
     });
   });
 
-  it.each(['subtask', 'custom'])('MobileTodayView pauses and resumes a %s focus timer', async (sourceType) => {
+  it.each(['subtask', 'custom'])('MobileTodayView completes an old in-progress %s without restarting a clock', async (sourceType) => {
     const actualStart = new Date(Date.now() - 60000).toISOString();
     const event = {
       id: 12,
@@ -396,43 +405,28 @@ describe('Independent Mobile UI (/m/*)', () => {
       source_id: sourceType === 'custom' ? null : 8,
       status: 'in_progress',
       actual_start_time: actualStart,
+      start_time: actualStart,
+      end_time: new Date(Date.now() + 60000).toISOString(),
       actual_end_time: null,
     };
-    manageTaskTimer
-      .mockResolvedValueOnce({ data: { event_status: 'pending', actual_start_time: actualStart }, error: null })
-      .mockResolvedValueOnce({ data: { event_status: 'in_progress', actual_start_time: actualStart }, error: null });
-    updateScheduleEvent
-      .mockResolvedValueOnce({ data: { ...event, status: 'pending' }, error: null })
-      .mockResolvedValueOnce({ data: event, error: null });
+    updateTaskProgress.mockResolvedValue({ data: { action: 'complete' } });
+    updateScheduleEvent.mockResolvedValue({ data: { ...event, status: 'completed' } });
     const refreshListener = vi.fn();
     window.addEventListener(TASK_LIBRARY_REFRESH_EVENT, refreshListener);
     try {
       await renderMobileSchedule([event]);
-      await act(async () => {
-        fireEvent.click(screen.getByRole('button', { name: '暂停' }));
-      });
-      const resume = await screen.findByRole('button', { name: '恢复计时' });
-      await waitFor(() => expect(resume).toBeEnabled());
-      expect(refreshListener).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText(/计时|暂停/)).not.toBeInTheDocument();
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '完成' })); });
       if (sourceType === 'custom') {
-        expect(updateScheduleEvent).toHaveBeenCalledWith(event.id, { status: 'pending' });
-        expect(manageTaskTimer).not.toHaveBeenCalled();
+        expect(updateScheduleEvent).toHaveBeenCalledWith(12, { status: 'completed' });
+        expect(updateTaskProgress).not.toHaveBeenCalled();
       } else {
-        expect(manageTaskTimer).toHaveBeenCalledWith(8, 'pause', sourceType, event.id);
-      }
-
-      await act(async () => {
-        fireEvent.click(resume);
-      });
-      await waitFor(() => expect(screen.getByRole('button', { name: sourceType === 'custom' ? '完成打卡' : '完成任务' })).toBeEnabled());
-      if (sourceType === 'custom') {
-        expect(updateScheduleEvent).toHaveBeenCalledWith(event.id, { status: 'in_progress' });
-      } else {
-        expect(manageTaskTimer).toHaveBeenCalledWith(8, 'start', sourceType, event.id);
+        expect(updateTaskProgress).toHaveBeenCalledWith({ source_id: 8, source_type: 'subtask', event_id: 12, action: 'complete' });
+        expect(refreshListener).toHaveBeenCalledTimes(1);
       }
     } finally {
       window.removeEventListener(TASK_LIBRARY_REFRESH_EVENT, refreshListener);
-      manageTaskTimer.mockReset();
+      updateTaskProgress.mockReset();
       updateScheduleEvent.mockReset();
     }
   });
@@ -449,6 +443,8 @@ describe('Independent Mobile UI (/m/*)', () => {
       end_time: `${today}T10:00:00`,
     };
     await renderMobileSchedule([event]);
+    fireEvent.click(screen.getByRole('button', { name: '全天' }));
+    fireEvent.click(await screen.findByRole('button', { name: '查看「整理手稿」' }));
     fireEvent.click(await screen.findByRole('button', { name: '编辑日程「整理手稿」' }));
     const sheet = within(screen.getByRole('dialog', { name: '编辑日程' }));
     expect(sheet.getByLabelText('日期')).toHaveValue(today);
@@ -477,7 +473,8 @@ describe('Independent Mobile UI (/m/*)', () => {
       start_time: `${tomorrow}T00:30:00`,
       end_time: `${tomorrow}T01:30:00`,
     });
-    expect(getDailySchedule).toHaveBeenCalledTimes(2);
+    expect(getDailySchedule).toHaveBeenCalledWith(tomorrow);
+    expect(getDailySchedule).toHaveBeenCalledTimes(3);
     expect(getDailySchedule).toHaveBeenLastCalledWith(today);
     expect(screen.queryByRole('dialog', { name: '编辑日程' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /编辑日程「(?:整理|复核)手稿」/ })).not.toBeInTheDocument();

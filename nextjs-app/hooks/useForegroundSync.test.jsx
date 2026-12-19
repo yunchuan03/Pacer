@@ -42,6 +42,30 @@ describe('useForegroundSync', () => {
     expect(onSyncNeeded).toHaveBeenCalledWith({ revision: 'rev-2' });
   });
 
+  it('refreshes a committed phone snapshot even during an in-flight baseline read', async () => {
+    let finish;
+    fetchSyncSummary.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }))
+      .mockResolvedValueOnce({ revision: '2' });
+    const refresh = vi.fn();
+    renderHook(() => useForegroundSync(refresh));
+    await act(async () => {
+      window.dispatchEvent(new Event('pathwise:workspace-synced'));
+      finish({ revision: '1' });
+    });
+    expect(fetchSyncSummary).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenLastCalledWith({ revision: '2' });
+  });
+
+  it('retries a failed data refresh on the next foreground check', async () => {
+    fetchSyncSummary.mockResolvedValueOnce({ revision: '1' }).mockResolvedValue({ revision: '2' });
+    const refresh = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValue(true);
+    renderHook(() => useForegroundSync(refresh));
+    await act(async () => {});
+    await act(async () => { window.dispatchEvent(new Event('online')); });
+    await act(async () => { window.dispatchEvent(new Event('online')); });
+    expect(refresh).toHaveBeenCalledTimes(2);
+  });
+
   it('does nothing when disabled', async () => {
     const onSyncNeeded = vi.fn();
     renderHook(() => useForegroundSync(onSyncNeeded, { enabled: false }));

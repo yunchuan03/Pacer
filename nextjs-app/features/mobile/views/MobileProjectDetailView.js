@@ -414,7 +414,7 @@ export default function MobileProjectDetailView() {
               </span>
               <span className="mt-0.5 block text-[11px] text-ink-muted">
                 {completed ? '已完成' : inProgress ? '进行中' : '待处理'}
-                {task.estimated_hours ? ` · 约 ${task.estimated_hours}h` : ''}
+                {task.remaining_minutes ? ` · 还需 ${task.remaining_minutes} 分钟` : task.estimated_hours ? ` · 约 ${task.estimated_hours}h` : ''}
               </span>
             </button>
             <TaskScheduleControl task={task} mobile canSchedule={statusKey === 'in_progress'} onRefresh={() => loadDetail({ silent: true })} />

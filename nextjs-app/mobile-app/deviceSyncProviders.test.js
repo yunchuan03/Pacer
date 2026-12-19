@@ -38,6 +38,9 @@ it('restores the Supabase session and sends the JWT to the workspace RPC after r
   expect(connection).toMatchObject({ workspaceId, email: account.email });
   expect(connection).not.toHaveProperty('password');
   localStorage.setItem(DEVICE_BINDING_KEY, JSON.stringify(connection));
+  expect(JSON.parse(localStorage.getItem('pacer-supabase-session-' + connection.sessionId))).toMatchObject({
+    access_token: token, refresh_token: 'fixture-refresh',
+  });
 
   const transport = getDeviceSyncProvider(connection)(connection);
   try {
@@ -48,4 +51,26 @@ it('restores the Supabase session and sends the JWT to the workspace RPC after r
   }
   forgetSupabaseSession(connection);
   expect(Object.keys(localStorage)).toEqual([DEVICE_BINDING_KEY]);
+});
+
+it('rejects an acknowledgement from an older server that discarded the timer log', async () => {
+  const records = Object.fromEntries([...workspaceTables, 'preferences'].map((table) => [table, []]));
+  records.events.push({ value: { id: 8, work_log: null }, version: 'a'.repeat(64) });
+  vi.stubGlobal('fetch', async () => Response.json({ accepted: ['events/8'], conflicts: [], records }));
+  const connection = { apiUrl: 'https://workspace.example.test', passcode: 'fixture' };
+  const transport = getDeviceSyncProvider(connection)(connection);
+  await expect(transport.exchange([
+    { table: 'events', id: 8, value: { id: 8, work_log: { elapsed_seconds: 360 } } },
+  ], new AbortController().signal)).rejects.toThrow('历史工时记录');
+});
+
+it.each(['tasks', 'subtasks'])('preserves local %s progress when a legacy sync service ignores it', async (table) => {
+  const records = Object.fromEntries([...workspaceTables, 'preferences'].map((name) => [name, []]));
+  records[table].push({ value: { id: 9 }, version: 'b'.repeat(64) });
+  vi.stubGlobal('fetch', async () => Response.json({ accepted: [table + '/9'], conflicts: [], records }));
+  const connection = { apiUrl: 'https://workspace.example.test', passcode: 'fixture' };
+  const transport = getDeviceSyncProvider(connection)(connection);
+  await expect(transport.exchange([
+    { table, id: 9, value: { id: 9, remaining_minutes: 35, defer_until: '2026-12-21T10:30:00' } },
+  ], new AbortController().signal)).rejects.toThrow('剩余工作量');
 });

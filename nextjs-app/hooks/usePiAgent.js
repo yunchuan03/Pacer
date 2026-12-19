@@ -224,15 +224,16 @@ export function usePiAgent({
     const hasCompletedTurn = storedMessages.some(
       (msg) => msg.role === 'assistant' && msg.content.trim().length > 0
     );
-    if (!hasCompletedTurn) {
+    // A cleared triage chat may still own the candidate list. It has no server session.
+    const itemsOnly = stored.profileId === 'idea-triage' && !stored.sessionId &&
+      Array.isArray(stored.messages) && stored.messages.length === 0;
+    if (!hasCompletedTurn && !itemsOnly) {
       return false;
     }
     const effectiveSavedAt = Number(stored.savedAt) || Number(fallbackSavedAt) || 0;
     lastSavedAtRef.current = Math.max(lastSavedAtRef.current, effectiveSavedAt);
-    if (stored.sessionId) {
-      sessionIdRef.current = stored.sessionId;
-      setSessionId(stored.sessionId);
-    }
+    sessionIdRef.current = stored.sessionId || null;
+    setSessionId(sessionIdRef.current);
     setMessages(storedMessages.map((msg) => ({ ...msg, isStreaming: false })));
     if (stored.profileState && typeof stored.profileState === 'object') {
       setProfileState(stored.profileState);
@@ -247,6 +248,7 @@ export function usePiAgent({
       return false;
     }
     const remote = await fetchCloudState(key);
+    if (key !== conversationKeyRef.current || isStreamingRef.current) return false;
     const remotePayload = remote?.payload;
     if (!remotePayload || typeof remotePayload !== 'object') {
       return false;
@@ -381,7 +383,7 @@ export function usePiAgent({
     const settledMessages = (Array.isArray(messages) ? messages : []).filter(
       (msg) => msg && !msg.isStreaming && typeof msg.content === 'string'
     );
-    if (settledMessages.length === 0) {
+    if (settledMessages.length === 0 && profileId !== 'idea-triage') {
       persistDirtyRef.current = false;
       return;
     }
@@ -791,35 +793,39 @@ export function usePiAgent({
     return nextState;
   }, []);
 
-  const resetSession = useCallback(async () => {
+  const resetSession = useCallback(async ({ keepTriageItems = false } = {}) => {
     abortActiveRequests();
 
     const previousSessionId = sessionIdRef.current;
+    const nextProfile = cloneProfileState(initialProfileStateRef.current);
+    const keepItems = keepTriageItems && profileId === 'idea-triage';
+    if (keepItems) {
+      for (const field of ['candidateProjects', 'looseTodos', 'createdProjectKeys', 'scheduledTodoKeys']) {
+        const value = profileStateRef.current?.[field];
+        if (Array.isArray(value)) nextProfile[field] = value;
+      }
+    }
     sessionIdRef.current = null;
+    messagesRef.current = [];
+    profileStateRef.current = nextProfile;
     persistDirtyRef.current = false;
 
     setSessionId(null);
     setMessages([]);
-    setProfileState(cloneProfileState(initialProfileStateRef.current));
+    setProfileState(nextProfile);
     setStatus('idle');
     setIsStreaming(false);
     setActiveTool(null);
     setError(null);
     if (conversationKeyRef.current) {
       const clearedAt = Math.max(Date.now(), lastSavedAtRef.current + 1);
-      clearAiJson(conversationKeyRef.current);
       lastSavedAtRef.current = clearedAt;
-      void saveCloudState(
-        conversationKeyRef.current,
-        {
-          cleared: true,
-          clearedAt,
-          savedAt: clearedAt,
-          profileId,
-          userId,
-        },
-        clearedAt
-      );
+      const payload = keepItems
+        ? compactConversationSnapshot({ profileId, userId, messages: [], profileState: nextProfile, savedAt: clearedAt })
+        : { cleared: true, clearedAt, savedAt: clearedAt, profileId, userId };
+      if (keepItems) writeAiJson(conversationKeyRef.current, payload);
+      else clearAiJson(conversationKeyRef.current);
+      void saveCloudState(conversationKeyRef.current, payload, clearedAt);
     }
 
     if (previousSessionId) {

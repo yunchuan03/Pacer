@@ -11,7 +11,9 @@ import { Input } from '@/components/ui/input';
 import StatusBadge from '@/components/ui/StatusBadge';
 import { Button } from '@/components/ui/button';
 import MobileEventEditorSheet from '@/features/mobile/components/MobileEventEditorSheet';
-import ScheduleTaskWorkActions, { canFinishTaskWork } from './ScheduleTaskWorkActions';
+import ScheduleTaskWorkActions from './ScheduleTaskWorkActions';
+import { ScheduleIssue } from './AgendaControls';
+import { cn } from '@/utils/cn';
 
 import {
   formatActualTimingInfo,
@@ -25,17 +27,20 @@ import {
 
 export default function ScheduleEventCard({
   event,
+  issue,
+  focusLabel,
+  onReschedule,
+  allEvents,
   currentDate,
   canMoveUp,
   canMoveDown,
   disabled,
   allowTimeEditing = true,
   onStatusToggle,
-  onPause,
-  onFinishSegment,
-  onContinue,
   onEdit,
   onDelete,
+  onCollapse,
+  mobile = false,
   onMoveStep,
   onTimeChange,
 }) {
@@ -48,8 +53,8 @@ export default function ScheduleEventCard({
     setEndTime(toTimeInputValue(event.end_time));
   }, [event.end_time, event.start_time]);
 
-  const handleCommitTimeChange = () => {
-    if (!allowTimeEditing || !startTime || !endTime) {
+  const handleCommitTimeChange = async (blurEvent) => {
+    if (!allowTimeEditing || blurEvent.currentTarget.contains(blurEvent.relatedTarget)) {
       return;
     }
 
@@ -59,11 +64,15 @@ export default function ScheduleEventCard({
       return;
     }
 
-    onTimeChange(event, {
+    const saved = startTime && endTime && await onTimeChange(event, {
       startTime,
       endTime,
       targetDate: currentDate,
     });
+    if (!saved) {
+      setStartTime(currentStartTime);
+      setEndTime(currentEndTime);
+    }
   };
 
   const handleTimeKeyDown = (keyboardEvent) => {
@@ -82,11 +91,19 @@ export default function ScheduleEventCard({
   const active = isInProgressEvent(event);
   const canceled = event.status === 'canceled';
   const recorded = event.work_log?.completion;
-  const showWorkActions = canFinishTaskWork(event) && onFinishSegment;
-  const timerLabel = completed ? '重新计时' : active ? '完成打卡' : event.actual_start_time ? '恢复计时' : '开始计时';
 
   return (
-    <li id={`event-${event.id}`} tabIndex={-1} className="scroll-mt-5 border-b border-rule px-2 py-4 last:border-b-0 focus:rounded-lg focus:bg-ochre-soft/50">
+    <li id={`event-${event.id}`} tabIndex={-1} className={cn(
+      'scroll-mt-5 space-y-2 border-b border-rule px-3 py-3 last:border-b-0 focus:rounded-lg focus:bg-ochre-soft/50',
+      active ? 'rounded-xl border border-seal/30 bg-seal-soft/35' : focusLabel && 'rounded-xl bg-paper-muted/70'
+    )}>
+      {onCollapse ? <button type="button" onClick={onCollapse} aria-label={`收起「${event.title}」`}
+        className="float-right min-h-11 px-2 text-xs text-ink-body hover:underline">收起</button> : null}
+      {active || (focusLabel && !issue?.overdue) ? (
+        <div className="flex items-center gap-3 text-xs font-medium text-ink-body">
+          {focusLabel || '进行中'}
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-[min(100%,16rem)] flex-1 space-y-2">
           <div className="flex flex-wrap items-center gap-2">
@@ -95,7 +112,7 @@ export default function ScheduleEventCard({
             {event.project_name ? (
               event.project_id ? (
                 <Link
-                  href={`/projects/${event.project_id}`}
+                  href={`${mobile ? '/m' : ''}/projects/${event.project_id}`}
                   className="inline-flex items-center rounded-full border border-rule bg-paper-muted/70 px-2 py-0.5 text-[11px] text-ink-body transition-colors hover:border-ink hover:text-ink"
                 >
                   {event.project_name}
@@ -109,14 +126,14 @@ export default function ScheduleEventCard({
           {event.description ? (
             <p className="w-full break-words text-sm leading-6 text-ink-body">{event.description}</p>
           ) : null}
+          {!allowTimeEditing && startTime ? <p className="text-sm tabular-nums text-ink-body">{startTime}–{endTime}</p> : null}
           {allowTimeEditing ? (
-            <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-ink-muted" onBlur={handleCommitTimeChange}>
               <Input
                 type="time"
                 aria-label={`${event.title} 开始时间`}
                 value={startTime}
                 onChange={(changeEvent) => setStartTime(changeEvent.target.value)}
-                onBlur={handleCommitTimeChange}
                 onKeyDown={handleTimeKeyDown}
                 disabled={disabled}
                 variant="underline"
@@ -128,7 +145,6 @@ export default function ScheduleEventCard({
                 aria-label={`${event.title} 结束时间`}
                 value={endTime}
                 onChange={(changeEvent) => setEndTime(changeEvent.target.value)}
-                onBlur={handleCommitTimeChange}
                 onKeyDown={handleTimeKeyDown}
                 disabled={disabled}
                 variant="underline"
@@ -158,55 +174,58 @@ export default function ScheduleEventCard({
         <div className="flex flex-wrap items-center gap-2 sm:flex-col sm:items-end">
           <div className="flex flex-wrap items-center gap-2">
             {completed || canceled ? <StatusBadge tone={completed ? 'moss' : 'neutral'}>{recorded === 'segment' ? '本段已结束' : completed ? '已完成' : '已取消'}</StatusBadge> : null}
-            <ScheduleTaskWorkActions event={event} disabled={disabled} onPause={onPause} onFinishSegment={onFinishSegment} onStatusToggle={onStatusToggle} onContinue={onContinue} />
-            {active && onPause && !showWorkActions ? (
-              <Button type="button" size="sm" variant="secondary" disabled={disabled} onClick={() => onPause(event)}>暂停</Button>
+            {!completed && !canceled ? (
+              <ScheduleTaskWorkActions event={event} disabled={disabled} onStatusToggle={onStatusToggle} />
+            ) : completed && !recorded ? (
+              <Button type="button" size="sm" className="min-h-11" variant="ghost" disabled={disabled}
+                onClick={() => onStatusToggle(event)}>撤销完成</Button>
             ) : null}
-            {canceled || recorded || showWorkActions ? null : (
-              <Button type="button" size="sm" variant={completed ? 'ghost' : 'primary'} disabled={disabled} onClick={() => onStatusToggle(event)}>
-                {timerLabel}
-              </Button>
-            )}
           </div>
           <div className="flex items-center gap-1">
             {onEdit ? (
-              <button type="button" disabled={disabled} onClick={() => setEditing(true)} aria-label={`调整 ${event.title} 的安排`} className="min-h-8 rounded-md px-2 text-xs text-slate-ink hover:bg-paper-muted">
+              <button type="button" disabled={disabled} onClick={() => setEditing(true)} aria-label={mobile ? `编辑日程「${event.title}」` : `调整 ${event.title} 的安排`} className="min-h-11 rounded-md px-2 text-xs text-slate-ink hover:bg-paper-muted">
                 <FiCalendar className="mr-1 inline" aria-hidden="true" />调整时间
               </button>
             ) : null}
-            <button
-              type="button"
-              onClick={() => onMoveStep(event, 'up')}
-              disabled={!canMoveUp || disabled}
-              aria-label={`上移 ${event.title}`}
-              className="rounded-md p-1.5 text-sm text-ink-muted transition-colors hover:bg-paper-muted hover:text-ink disabled:opacity-25"
-            >
-              <FaArrowUp />
-            </button>
-            <button
-              type="button"
-              onClick={() => onMoveStep(event, 'down')}
-              disabled={!canMoveDown || disabled}
-              aria-label={`下移 ${event.title}`}
-              className="rounded-md p-1.5 text-sm text-ink-muted transition-colors hover:bg-paper-muted hover:text-ink disabled:opacity-25"
-            >
-              <FaArrowDown />
-            </button>
+            {onMoveStep ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onMoveStep(event, 'up')}
+                  disabled={!canMoveUp || disabled}
+                  aria-label={`上移 ${event.title}`}
+                  className="rounded-md p-1.5 text-sm text-ink-muted transition-colors hover:bg-paper-muted hover:text-ink disabled:opacity-25"
+                >
+                  <FaArrowUp />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onMoveStep(event, 'down')}
+                  disabled={!canMoveDown || disabled}
+                  aria-label={`下移 ${event.title}`}
+                  className="rounded-md p-1.5 text-sm text-ink-muted transition-colors hover:bg-paper-muted hover:text-ink disabled:opacity-25"
+                >
+                  <FaArrowDown />
+                </button>
+              </>
+            ) : null}
             <button
               type="button"
               onClick={() => onDelete(event)}
               disabled={disabled}
-              aria-label={`删除 ${event.title}`}
-              className="rounded-md p-1.5 text-sm text-ink-muted transition-colors hover:bg-seal-soft hover:text-seal disabled:opacity-25"
+              aria-label={mobile ? `删除「${event.title}」` : `删除 ${event.title}`}
+              className="grid min-h-11 min-w-11 place-items-center rounded-md text-sm text-ink-muted transition-colors hover:bg-seal-soft hover:text-seal disabled:opacity-25"
             >
               <FaRegTrashAlt />
             </button>
           </div>
         </div>
       </div>
+      <ScheduleIssue event={event} issue={issue} onReschedule={onReschedule} disabled={disabled} />
       {editing ? (
         <MobileEventEditorSheet
           event={event}
+          events={allEvents}
           currentDate={currentDate}
           onClose={() => setEditing(false)}
           onSave={async (updates, date) => {

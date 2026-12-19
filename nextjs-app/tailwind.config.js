@@ -36,6 +36,10 @@ module.exports = {
         'slate-ink': '#3D5A6C',
         'slate-ink-soft': '#EDF2F5',
 
+        // 左滑操作区使用较柔和的墨色和朱红，保留纸白色文字。
+        'swipe-ink': '#56524D',
+        'swipe-seal': '#B7554B',
+
         // 旧色名别名，确保未迁移模块平滑过渡
         header: '#23211E',
         body: '#4B4843',

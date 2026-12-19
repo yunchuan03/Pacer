@@ -9,6 +9,8 @@ import { InlineNotice } from '@/components/ui/InlineNotice';
 import { StatusBadge } from '@/components/ui/StatusBadge';
 import LoadingSpinner from '@/components/ui/LoadingSpinner';
 import { useUserPreferencesV2 } from '../hooks/useUserPreferencesV2';
+import useForegroundSync from '@/hooks/useForegroundSync';
+import DayBudgetEditor from '@/features/schedule-planning/components/DayBudgetEditor';
 
 const weekDays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const breakTypes = [
@@ -37,6 +39,12 @@ const UserPreferencesSettings = () => {
   const [localChanges, setLocalChanges] = useState({});
   const [saveTimeouts, setSaveTimeouts] = useState({});
   const [actionError, setActionError] = useState(null);
+  const [budgetDay, setBudgetDay] = useState(null);
+
+  useForegroundSync(() => {
+    if (isLoading || budgetDay !== null || Object.keys(localChanges).length || Object.values(isSaving).some(Boolean)) return false;
+    return refetch({ silent: true });
+  }, { pollIntervalMs: 8000 });
 
   const toggleDayExpansion = (dayOfWeek) => {
     setExpandedDays((prev) => ({
@@ -94,12 +102,39 @@ const UserPreferencesSettings = () => {
     setIsSaving((prev) => ({ ...prev, [dayOfWeek]: true }));
     setActionError(null);
     try {
-      await updateDayPreferences(dayOfWeek, { is_workday: isWorkday });
+      const previous = preferences.daily_preferences.find((item) => item.day_of_week === dayOfWeek);
+      await updateDayPreferences(dayOfWeek, {
+        is_workday: isWorkday,
+        ...(isWorkday && previous?.max_daily_hours === 0 ? { max_daily_hours: 8 } : {}),
+      });
     } catch (err) {
       console.error('Failed to update workday status:', err);
       setActionError(err?.message || '更新工作日状态失败，请重试。');
     } finally {
       setIsSaving((prev) => ({ ...prev, [dayOfWeek]: false }));
+    }
+  };
+
+  const saveBudget = async (day, budget) => {
+    setIsSaving((prev) => ({ ...prev, [day]: true }));
+    setActionError(null);
+    try {
+      const changes = budget ? {
+        flexible_window: { start_time: budget.start_time, end_time: budget.end_time },
+        max_daily_hours: budget.max_daily_hours,
+      } : { flexible_window: null };
+      if (day === 0) {
+        await updatePreferences({
+          daily_preferences: preferences.daily_preferences.map((item) => item.is_workday ? { ...item, ...changes } : item),
+        });
+      } else {
+        await updateDayPreferences(day, changes);
+      }
+      setBudgetDay(null);
+    } catch (err) {
+      setActionError(err?.message || '保存工作量失败，请重试。');
+    } finally {
+      setIsSaving((prev) => ({ ...prev, [day]: false }));
     }
   };
 
@@ -296,7 +331,7 @@ const UserPreferencesSettings = () => {
         <div className="space-y-1">
           <h2 className="font-display text-lg font-semibold tracking-tight text-ink">全局节奏</h2>
           <p className="text-sm leading-6 text-ink-body">
-            先定义默认任务时长与自动排程，再按星期展开具体时段。
+            开启智能安排后，会根据项目截止日、剩余工作量和可用时间自动分配工作。
           </p>
         </div>
 
@@ -335,7 +370,16 @@ const UserPreferencesSettings = () => {
       </section>
 
       <section className="space-y-2">
-        <h2 className="font-display text-lg font-semibold tracking-tight text-ink">每日工作与休息安排</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-display text-lg font-semibold tracking-tight text-ink">每日工作与休息安排</h2>
+          <Button type="button" variant="secondary" size="sm" className="min-h-11"
+            disabled={!preferences.daily_preferences.some((item) => item.is_workday)}
+            onClick={() => setBudgetDay(budgetDay === 0 ? null : 0)}>统一设置工作日</Button>
+        </div>
+        <p className="text-xs leading-5 text-ink-body">可以只定每天做多久和最早、最晚时间。临时变动可直接在日程里单独改一天。</p>
+        {budgetDay === 0 ? <DayBudgetEditor weekly preference={preferences.daily_preferences.find((item) => item.is_workday)}
+          disabled={isSaving[0]} onSave={(budget) => saveBudget(0, budget)}
+          onReset={() => saveBudget(0, null)} onCancel={() => setBudgetDay(null)} /> : null}
         <div className="border-t border-rule">
           {preferences.daily_preferences.map((dayPref) => {
             const dayKey = dayPref.day_of_week;
@@ -384,7 +428,7 @@ const UserPreferencesSettings = () => {
                     </span>
                     {dayPref.is_workday ? (
                       <StatusBadge tone="neutral" className="font-mono tabular-nums">
-                        {dayPref.work_slots?.length || 0} 个工作时段
+                        {dayPref.flexible_window ? `弹性 · ${dayPref.max_daily_hours} 小时` : `${dayPref.work_slots?.length || 0} 个工作时段`}
                       </StatusBadge>
                     ) : (
                       <StatusBadge tone="ochre">休息日</StatusBadge>
@@ -403,7 +447,19 @@ const UserPreferencesSettings = () => {
 
                 {isExpanded && dayPref.is_workday ? (
                   <div className="space-y-6 border-t border-rule bg-paper-muted/30 px-3 py-5">
-                    <div className="space-y-3">
+                    {budgetDay === dayKey ? <DayBudgetEditor weekly preference={dayPref}
+                      disabled={isSaving[dayKey]} onSave={(budget) => saveBudget(dayKey, budget)}
+                      onReset={dayPref.flexible_window ? () => saveBudget(dayKey, null) : null}
+                      onCancel={() => setBudgetDay(null)} /> : (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-ink-body">
+                        <span>{dayPref.flexible_window
+                          ? `${dayPref.flexible_window.start_time.slice(0, 5)}–${dayPref.flexible_window.end_time.slice(0, 5)} 内灵活安排`
+                          : '当前按固定时段安排'}</span>
+                        <Button type="button" size="sm" variant="secondary" className="min-h-11"
+                          onClick={() => setBudgetDay(dayKey)}>{dayPref.flexible_window ? '调整工作量' : '改为弹性安排'}</Button>
+                      </div>
+                    )}
+                    {!dayPref.flexible_window && budgetDay !== dayKey ? <div className="space-y-3">
                       <div className="flex items-center justify-between gap-2">
                         <h3 className="text-sm font-semibold text-ink">工作时间段</h3>
                         <Button
@@ -489,7 +545,7 @@ const UserPreferencesSettings = () => {
                           </div>
                         ))}
                       </div>
-                    </div>
+                    </div> : null}
 
                     <div className="space-y-3">
                       <div className="flex items-center justify-between gap-2">

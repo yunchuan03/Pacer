@@ -1,6 +1,8 @@
 'use client';
 
 import React, { Suspense, useEffect } from 'react';
+import { usePathname } from 'next/navigation';
+import { useOptionalLayout } from '@/context/LayoutContext';
 import Sidebar from './Sidebar';
 import RightSidebar from './RightSidebar';
 import MobileBottomNav from './MobileBottomNav';
@@ -8,7 +10,11 @@ import { useModal } from '@/context/ModalContext';
 
 export default function AppLayout({ children }) {
   const { isOpen, modalContent, closeModal } = useModal();
-  const gridColumns = 'lg:grid-cols-[clamp(9rem,16vw,15rem)_minmax(0,1fr)_clamp(15rem,24vw,22rem)]';
+  const layout = useOptionalLayout();
+  const showAside = usePathname() !== '/schedule' || layout?.showRightSidebar;
+  const gridColumns = showAside
+    ? 'lg:grid-cols-[clamp(9rem,16vw,15rem)_minmax(0,1fr)_clamp(15rem,24vw,22rem)]'
+    : 'lg:grid-cols-[clamp(9rem,16vw,15rem)_minmax(0,1fr)]';
 
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -34,7 +40,7 @@ export default function AppLayout({ children }) {
             {children}
           </div>
         </main>
-        <RightSidebar />
+        {showAside ? <RightSidebar /> : null}
       </div>
 
       <Suspense fallback={null}>

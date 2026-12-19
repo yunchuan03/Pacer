@@ -29,7 +29,7 @@ def normalize_database_url(database_url: str) -> str:
 
 class Settings(BaseSettings):
     model_config = ConfigDict(
-        env_file=(".env", ".env.local"),
+        env_file=(BACKEND_DIR / ".env", BACKEND_DIR / ".env.local"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         env_prefix="AITASK_",
@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     db_pool_size: int = 5
     db_max_overflow: int = 10
     db_pool_timeout: int = 30
+    # Keep environment credentials on the server when switching to a cloud DB.
+    seed_postgres_ai_config: bool = False
+    local_ai_config_path: Optional[str] = None
     
     # ==================== 日志配置 ====================
     log_level: str = "INFO"

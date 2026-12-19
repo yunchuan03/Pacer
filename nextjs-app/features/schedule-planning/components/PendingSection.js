@@ -7,9 +7,6 @@ export default function PendingSection({
   currentDate,
   isEventMutating,
   onStatusToggle,
-  onPause,
-  onFinishSegment,
-  onContinue,
   onEdit,
   onDeleteEvent,
   onTimeChange,
@@ -35,9 +32,6 @@ export default function PendingSection({
             disabled={isEventMutating(event.id)}
             allowTimeEditing={false}
             onStatusToggle={onStatusToggle}
-            onPause={onPause}
-            onFinishSegment={onFinishSegment}
-            onContinue={onContinue}
             onEdit={onEdit}
             onDelete={onDeleteEvent}
             onMoveStep={() => {}}

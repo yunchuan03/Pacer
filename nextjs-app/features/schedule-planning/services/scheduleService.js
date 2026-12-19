@@ -6,7 +6,6 @@ import {
   getDailySchedule,
   getDayPreference,
   getUnscheduledTasks,
-  manageTaskTimer,
   updateScheduleEvent,
 } from '@/services/scheduleApi';
 
@@ -20,9 +19,6 @@ export {
 };
 
 export const fetchDayPreference = (dayOfWeek) => getDayPreference(dayOfWeek);
-
-export const requestScheduleTimer = (taskId, action, sourceType, eventId) =>
-  manageTaskTimer(taskId, action, sourceType, eventId);
 
 export const fetchUnscheduledTasks = () => getUnscheduledTasks();
 

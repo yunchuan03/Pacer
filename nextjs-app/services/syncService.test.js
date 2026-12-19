@@ -66,6 +66,21 @@ describe('syncService', () => {
     expect(await fetchSyncSummary()).toBeNull();
   });
 
+  it('离线清空聊天后重新打开时忽略旧对话，允许更新的对话同步回来', async () => {
+    const key = 'conversation:idea-triage';
+    global.fetch = vi.fn().mockRejectedValueOnce(new Error('offline'));
+    await saveCloudState(key, { cleared: true, savedAt: 2000 }, 2000);
+    cancelPendingCloudSaves();
+
+    const remote = (time) => ({
+      ok: true,
+      json: async () => ({ state_key: key, client_updated_at: time, payload: { sessionId: 'session' } }),
+    });
+    global.fetch = vi.fn().mockResolvedValueOnce(remote(1000)).mockResolvedValueOnce(remote(3000));
+    expect((await fetchCloudState(key)).payload.cleared).toBe(true);
+    expect((await fetchCloudState(key)).payload.sessionId).toBe('session');
+  });
+
   it('reads, saves, debounces, and deletes cloud states cleanly', async () => {
     vi.useFakeTimers();
     global.fetch = vi.fn().mockResolvedValue({

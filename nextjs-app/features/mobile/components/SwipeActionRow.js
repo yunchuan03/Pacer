@@ -25,6 +25,7 @@ export default function SwipeActionRow({
   const [offsetX, setOffsetX] = useState(isOpen ? -maxRevealWidth : 0);
   const [dragging, setDragging] = useState(false);
   const offsetRef = useRef(isOpen ? -maxRevealWidth : 0);
+  const rowRef = useRef(null);
 
   const gestureRef = useRef({
     active: false,
@@ -42,6 +43,15 @@ export default function SwipeActionRow({
       setOffsetX(next);
     }
   }, [isOpen, maxRevealWidth]);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const closeOutside = (event) => {
+      if (!rowRef.current?.contains(event.target)) onOpenChange?.(false);
+    };
+    document.addEventListener('pointerdown', closeOutside, true);
+    return () => document.removeEventListener('pointerdown', closeOutside, true);
+  }, [isOpen, onOpenChange]);
 
   const setOpenState = (nextOpen) => {
     const next = nextOpen ? -maxRevealWidth : 0;
@@ -62,7 +72,7 @@ export default function SwipeActionRow({
     };
   };
 
-  const moveDrag = (clientX, clientY, preventDefault) => {
+  const moveDrag = (clientX, clientY) => {
     const state = gestureRef.current;
     if (!state.active) return;
 
@@ -92,7 +102,6 @@ export default function SwipeActionRow({
       return;
     }
 
-    preventDefault?.();
     state.didSwipe = true;
     const rawOffset = state.baseOffset + dx;
     const clamped = Math.max(-maxRevealWidth, Math.min(0, rawOffset));
@@ -100,7 +109,7 @@ export default function SwipeActionRow({
     setOffsetX(clamped);
   };
 
-  const endDrag = () => {
+  const endDrag = (cancelled = false) => {
     const state = gestureRef.current;
     if (!state.active) return;
     const wasHorizontal = state.locked === 'horizontal';
@@ -112,11 +121,13 @@ export default function SwipeActionRow({
       return;
     }
 
-    const shouldOpen = Math.abs(offsetRef.current) >= maxRevealWidth * SNAP_OPEN_RATIO;
-    setOpenState(shouldOpen);
+    const travelled = Math.abs(offsetRef.current - state.baseOffset);
+    const toggle = !cancelled && travelled >= maxRevealWidth * SNAP_OPEN_RATIO;
+    setOpenState(toggle ? state.baseOffset === 0 : isOpen);
   };
 
   const handleTouchStart = (event) => {
+    if (event.touches.length !== 1) return endDrag(true);
     const touch = event.touches?.[0];
     if (!touch) return;
     beginDrag(touch.clientX, touch.clientY);
@@ -125,15 +136,15 @@ export default function SwipeActionRow({
   const handleTouchMove = (event) => {
     const touch = event.touches?.[0];
     if (!touch) return;
-    moveDrag(touch.clientX, touch.clientY, () => {
-      if (event.cancelable) {
-        event.preventDefault();
-      }
-    });
+    // touch-pan-y leaves vertical scrolling to the browser, including passive touch listeners.
+    moveDrag(touch.clientX, touch.clientY);
   };
 
-  const handleTouchEnd = () => {
-    endDrag();
+  const handlePointerDown = (event) => {
+    // Touchscreens also emit pointer events. Track each gesture only once.
+    if (event.pointerType === 'touch' || event.button !== 0 || event.isPrimary === false) return;
+    beginDrag(event.clientX, event.clientY);
+    event.target.setPointerCapture?.(event.pointerId);
   };
 
   const handleForegroundClickCapture = (event) => {
@@ -156,13 +167,18 @@ export default function SwipeActionRow({
 
   return (
     <div
+      ref={rowRef}
       data-swipe-open={isOpen ? 'true' : 'false'}
       className={cn('relative overflow-hidden rounded-2xl', className)}
     >
       {/* 右侧操作槽：仅在左滑时露出 */}
       <div
         aria-hidden={!isOpen}
-        className="absolute inset-y-0 right-0 flex items-stretch"
+        inert={!isOpen}
+        className={cn(
+          'absolute inset-y-0 right-0 flex items-stretch',
+          !isOpen && !dragging && 'invisible transition-[visibility] duration-200'
+        )}
         style={{ width: `${maxRevealWidth}px` }}
       >
         {actions.map((action) => (
@@ -179,12 +195,12 @@ export default function SwipeActionRow({
               action.onClick?.();
             }}
             className={cn(
-              'flex h-full flex-col items-center justify-center gap-1 px-2 text-xs font-medium transition-opacity disabled:opacity-50',
+              'flex h-full flex-col items-center justify-center gap-1 px-2 text-xs font-medium text-paper transition-colors focus-visible:-outline-offset-2 focus-visible:outline-paper disabled:opacity-50',
               action.tone === 'danger'
-                ? 'bg-seal text-paper active:bg-seal/90'
+                ? 'bg-swipe-seal active:bg-seal'
                 : action.tone === 'restore'
-                  ? 'bg-moss text-paper active:bg-moss/90'
-                  : 'bg-ink text-paper active:bg-ink/90'
+                  ? 'bg-moss active:bg-moss/90'
+                  : 'bg-swipe-ink active:bg-ink-body'
             )}
             style={{ width: `${ACTION_BUTTON_WIDTH}px` }}
           >
@@ -198,11 +214,19 @@ export default function SwipeActionRow({
       <div
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        onTouchCancel={handleTouchEnd}
+        onTouchEnd={() => endDrag()}
+        onTouchCancel={() => endDrag(true)}
+        onPointerDown={handlePointerDown}
+        onPointerMove={(event) => {
+          if (event.pointerType !== 'touch') moveDrag(event.clientX, event.clientY);
+        }}
+        onPointerUp={(event) => { if (event.pointerType !== 'touch') endDrag(); }}
+        onPointerCancel={(event) => { if (event.pointerType !== 'touch') endDrag(true); }}
+        onLostPointerCapture={(event) => { if (event.pointerType !== 'touch') endDrag(true); }}
+        onDragStart={(event) => event.preventDefault()}
         onClickCapture={handleForegroundClickCapture}
         className={cn(
-          'relative z-10 touch-pan-y bg-paper',
+          'relative z-10 touch-pan-y select-none bg-paper',
           dragging ? '' : 'transition-transform duration-200 ease-out'
         )}
         style={{ transform: `translate3d(${offsetX}px, 0, 0)` }}

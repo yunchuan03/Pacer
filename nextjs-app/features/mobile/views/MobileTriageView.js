@@ -14,6 +14,7 @@ import {
 } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
+import ClearTriageDialog from '@/features/create-project/components/ClearTriageDialog';
 import { Textarea } from '@/components/ui/input';
 import { InlineNotice } from '@/components/ui/InlineNotice';
 import { StatusBadge } from '@/components/ui/StatusBadge';
@@ -26,8 +27,7 @@ import {
   getIdeaTodoKey,
   removeCreatedCandidateProjectsFromState,
 } from '@/lib/pi-kernel/clientHelpers';
-import { createScheduleEvent } from '@/services/scheduleApi';
-import { formatScheduleTime } from '@/features/schedule-planning/utils/scheduleEventUtils';
+import { quickScheduleTodoForToday } from '@/features/schedule-planning/utils/scheduleTaskQuickAdd';
 import { getCurrentUserId } from '@/services/userSession';
 import { aiDraftKeys } from '@/utils/aiDraftStore';
 import { batchApproveCandidateProjects } from '@/features/create-project/utils/batchApproveCandidates';
@@ -56,22 +56,6 @@ const ACTIVE_TOOL_LABELS = {
   create_inspiration_fragment: '正在记录灵感碎片…',
   list_inspiration_fragments: '正在查看灵感碎片…',
   organize_inspiration_fragment: '正在整理灵感碎片…',
-};
-
-const PERIOD_DEFAULT_HOUR = { 上午: 10, 下午: 15, 晚上: 20 };
-
-const resolveTodoTimeRange = (todo) => {
-  const now = new Date();
-  const start = new Date(now);
-  const periodHour = todo?.suggestedPeriod ? PERIOD_DEFAULT_HOUR[todo.suggestedPeriod] : null;
-  if (periodHour !== null && periodHour !== undefined) {
-    start.setHours(periodHour, 0, 0, 0);
-  } else {
-    const nextHalfHour = Math.ceil(now.getMinutes() / 30) * 30;
-    start.setMinutes(nextHalfHour, 0, 0);
-  }
-  const minutes = Math.max(15, Math.min(240, Number(todo?.estimatedMinutes) || 30));
-  return { start, end: new Date(start.getTime() + minutes * 60 * 1000) };
 };
 
 export default function MobileTriageView() {
@@ -244,18 +228,7 @@ export default function MobileTriageView() {
     }
     setAddingTodoIds((prev) => ({ ...prev, [key]: true }));
     try {
-      const { start, end } = resolveTodoTimeRange(todo);
-      const { error: reqError } = await createScheduleEvent({
-        user_id: currentUserId,
-        title: todo.title,
-        description: todo.description || '来自移动端灵感助手的零散待办',
-        start_time: formatScheduleTime(start),
-        end_time: formatScheduleTime(end),
-        is_flexible: true,
-        source_type: 'custom',
-        source_id: null,
-        status: 'pending',
-      });
+      const { error: reqError, time } = await quickScheduleTodoForToday(todo, currentUserId);
       if (reqError) {
         setNotice({ tone: 'error', text: `加入今日日程失败：${reqError}` });
         return;
@@ -270,7 +243,7 @@ export default function MobileTriageView() {
           return { ...prev, scheduledTodoKeys: [...prevKeys, key] };
         });
       }
-      setNotice({ tone: 'success', text: `已将「${todo.title}」加入今日日程。` });
+      setNotice({ tone: 'success', text: `已将「${todo.title}」安排在今天 ${time}。` });
     } finally {
       setAddingTodoIds((prev) => {
         const next = { ...prev };
@@ -421,8 +394,7 @@ export default function MobileTriageView() {
     }
   };
 
-  const handleConfirmReset = () => {
-    clearDraftInput();
+  const handleConfirmReset = (options) => {
     setNotice(null);
     setAddedTodoIds({});
     setCreatedProjectIds({});
@@ -431,7 +403,7 @@ export default function MobileTriageView() {
     setSheetOpen(false);
     setConfirmBatchApproveOpen(false);
     setConfirmResetOpen(false);
-    resetSession();
+    resetSession(options);
   };
 
   const handlePreviewCreated = (project, candidate) => {
@@ -472,15 +444,12 @@ export default function MobileTriageView() {
           <button
             type="button"
             onClick={() => setConfirmResetOpen(true)}
-            disabled={
-              (safeMessages.length === 0 && !isStreaming && totalCandidates === 0) ||
-              isBatchApproving
-            }
-            aria-label="手动清空灵感对话"
+            disabled={(!safeMessages.length && !totalCandidates) || isStreaming || isBatchApproving}
+            aria-label={!safeMessages.length && totalCandidates ? '清空候选项' : '手动清空灵感对话'}
             className="inline-flex h-8 items-center gap-1 rounded-lg border border-rule bg-paper px-2 text-xs text-ink-muted hover:text-ink disabled:opacity-40"
           >
             <FiTrash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>清空</span>
+            <span>{!safeMessages.length && totalCandidates ? '清空候选项' : '清空'}</span>
           </button>
         </div>
       </div>
@@ -736,7 +705,7 @@ export default function MobileTriageView() {
                       type="button"
                       size="sm"
                       variant={added ? 'secondary' : 'primary'}
-                      disabled={added || adding}
+                      disabled={added || Object.keys(addingTodoIds).length > 0}
                       onClick={() => handleAddTodo(todo, idx)}
                       className="min-h-[38px] shrink-0 gap-1 rounded-lg px-3 text-xs"
                     >
@@ -765,24 +734,13 @@ export default function MobileTriageView() {
 
       {/* 弹出式确认：手动清空灵感对话 */}
       {confirmResetOpen ? (
-        <div
-          className="fixed inset-0 z-[60] flex items-center justify-center bg-ink/45 p-4 backdrop-blur-[1px]"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) {
-              setConfirmResetOpen(false);
-            }
-          }}
-        >
-          <ConfirmDialog
-            title="清空灵感对话？"
-            description="将清空当前对话记录与未立项候选项，并同步清理其他已登录设备上的同一会话。"
-            confirmLabel="确认清空"
-            cancelLabel="取消"
-            tone="danger"
-            onConfirm={handleConfirmReset}
-            onCancel={() => setConfirmResetOpen(false)}
-          />
-        </div>
+        <ClearTriageDialog
+          hasMessages={safeMessages.length > 0}
+          hasItems={totalCandidates > 0}
+          disabled={isStreaming || isBatchApproving}
+          onConfirm={handleConfirmReset}
+          onCancel={() => setConfirmResetOpen(false)}
+        />
       ) : null}
 
       {/* 弹出式确认：一键批准所有候选项目 */}

@@ -5,22 +5,33 @@ import RightSidebar from '@/components/layout/RightSidebar';
 import { LayoutProvider } from '@/context/LayoutContext';
 import {
   captureInspirationFragment,
+  deleteInspirationFragment,
   getInspirationFragments,
   organizeInboxFragments,
+  updateInspirationFragment,
 } from '@/services/inspirationService';
 import InspirationInbox from './InspirationInbox';
 
 vi.mock('@/hooks/useForegroundSync', () => ({ default: vi.fn() }));
 vi.mock('@/services/inspirationService', () => ({
   captureInspirationFragment: vi.fn(),
+  deleteInspirationFragment: vi.fn(),
   getInspirationFragments: vi.fn(),
   organizeInboxFragments: vi.fn(),
+  updateInspirationFragment: vi.fn(),
 }));
 
 beforeEach(() => {
   vi.resetAllMocks();
   window.localStorage.clear();
 });
+
+function swipe(card, dx = -110, dy = 0, cancel = false) {
+  fireEvent.touchStart(card, { touches: [{ clientX: 170, clientY: 100 }] });
+  fireEvent.touchMove(card, { touches: [{ clientX: 170 + dx, clientY: 100 + dy }] });
+  if (cancel) fireEvent.touchCancel(card);
+  else fireEvent.touchEnd(card);
+}
 
 it('shows saved fragments in the desktop sidebar and refreshes it after capture', async () => {
   const fragment = { id: 1, content: '做一个会归档问题的读书笔记', tags: [] };
@@ -49,6 +60,9 @@ it('shows saved fragments in the desktop sidebar and refreshes it after capture'
   fireEvent.click(workspace.getByRole('button', { name: '记下灵感' }));
 
   expect(await sidebar.findByText(fragment.content)).toBeInTheDocument();
+  expect(sidebar.getByRole('button', { name: '编辑' })).toBeVisible();
+  expect(sidebar.getByRole('button', { name: '删除' })).toBeVisible();
+  expect(sidebar.queryByText('左滑可编辑或删除')).not.toBeInTheDocument();
   expect(sidebar.getByRole('button', { name: '待整理' })).toHaveAttribute('aria-pressed', 'true');
   expect(workspace.getByRole('textbox', { name: '快速记录' })).toHaveValue('');
 });
@@ -63,6 +77,124 @@ it('shows searchable saved fragments below the mobile capture form', async () =>
   expect(await workspace.findByText('把纸面草稿拍成索引')).toBeInTheDocument();
   expect(workspace.getByRole('searchbox', { name: '搜索灵感碎片' })).toBeInTheDocument();
   expect(workspace.queryByRole('link', { name: '打开灵感助手' })).not.toBeInTheDocument();
+});
+
+it('reveals one mobile action row at a time and ignores scrolling, small and cancelled swipes', async () => {
+  const items = [{ id: 1, content: '散步拍照' }, { id: 2, content: '整理笔记' }];
+  getInspirationFragments.mockResolvedValue({ data: { items, next_offset: null } });
+  render(<InspirationInbox />);
+  const first = await screen.findByText('散步拍照');
+  const second = screen.getByText('整理笔记');
+  const edit = () => screen.queryByRole('button', { name: /^编辑灵感/ });
+  const remove = () => screen.queryByRole('button', { name: /^删除灵感/ });
+  expect(edit()).toBeNull();
+  expect(remove()).toBeNull();
+  swipe(first, -60, 120);
+  swipe(first, -30);
+  swipe(first, 100);
+  swipe(first, -110, 0, true);
+  expect(edit()).toBeNull();
+  swipe(first);
+  expect(edit()).toHaveAccessibleName('编辑灵感「散步拍照」');
+  expect(remove()).toHaveAccessibleName('删除灵感「散步拍照」');
+  swipe(second);
+  expect(edit()).toHaveAccessibleName('编辑灵感「整理笔记」');
+  expect(remove()).toHaveAccessibleName('删除灵感「整理笔记」');
+  swipe(second, 80);
+  expect(remove()).toBeNull();
+  swipe(second);
+  fireEvent.touchStart(second, { touches: [{ clientX: 40, clientY: 100 }] });
+  fireEvent.touchEnd(second);
+  fireEvent.click(second);
+  expect(edit()).toBeNull();
+  swipe(first);
+  fireEvent.click(screen.getByRole('button', { name: '全部' }));
+  await screen.findByText('散步拍照');
+  expect(edit()).toBeNull();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(deleteInspirationFragment).not.toHaveBeenCalled();
+});
+
+it('supports dragging with a mouse, tapping outside and opening actions without a gesture', async () => {
+  getInspirationFragments.mockResolvedValue({ data: { items: [{ id: 1, content: '城市摄影' }], next_offset: null } });
+  render(<InspirationInbox />);
+  const card = await screen.findByText('城市摄影');
+  for (const [type, clientX] of [['pointerdown', 210], ['pointermove', 105], ['pointerup', 105]]) {
+    fireEvent(card, new MouseEvent(type, { bubbles: true, button: 0, clientX, clientY: 80 }));
+  }
+  const toggle = screen.getByRole('button', { name: '灵感「城市摄影」的操作' });
+  expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  fireEvent.pointerDown(screen.getByRole('searchbox'));
+  expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  fireEvent.click(toggle);
+  expect(screen.getByRole('button', { name: '编辑灵感「城市摄影」' })).toBeVisible();
+});
+
+it('edits organized notes without losing the active search or a draft on error', async () => {
+  let item = { id: 9, content: '阅读\n原文', summary: '读书', tags: ['书'], updated_at: 'v1' };
+  getInspirationFragments.mockImplementation(async () => ({ data: { items: [item], next_offset: null } }));
+  updateInspirationFragment.mockResolvedValueOnce({ error: '网络暂时不可用' })
+    .mockImplementation(async (_, changes) => {
+      item = { ...item, ...changes, updated_at: 'v2' };
+      return { data: item };
+    });
+  render(<InspirationInbox />);
+  fireEvent.click(screen.getByRole('button', { name: '已整理' }));
+  fireEvent.change(screen.getByRole('searchbox'), { target: { value: '阅读' } });
+  fireEvent.click(screen.getByRole('button', { name: '搜索' }));
+  swipe(await screen.findByText('阅读 原文'));
+  fireEvent.click(screen.getByRole('button', { name: '编辑灵感「读书」' }));
+  expect(screen.queryByRole('button', { name: '删除灵感「读书」' })).toBeNull();
+  const dialog = within(screen.getByRole('dialog', { name: '编辑灵感' }));
+  const text = dialog.getByRole('textbox', { name: '灵感原文' });
+  const save = dialog.getByRole('button', { name: '保存修改' });
+  expect(text).toHaveValue('阅读\n原文');
+  expect(save).toBeDisabled();
+  fireEvent.change(text, { target: { value: '   ' } });
+  expect(save).toBeDisabled();
+  fireEvent.change(text, { target: { value: ' 阅读新计划 ' } });
+  fireEvent.change(dialog.getByLabelText('摘要'), { target: { value: '新摘要' } });
+  fireEvent.change(dialog.getByLabelText('标签'), { target: { value: '书，阅读,书' } });
+  fireEvent.click(save);
+  expect(await dialog.findByRole('alert')).toHaveTextContent('网络暂时不可用');
+  expect(text).toHaveValue(' 阅读新计划 ');
+  fireEvent.click(save);
+  await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  expect(screen.getByText('阅读新计划')).toBeInTheDocument();
+  expect(updateInspirationFragment).toHaveBeenCalledWith(9, {
+    content: '阅读新计划', summary: '新摘要', tags: ['书', '阅读'],
+  }, 'v1');
+  expect(screen.getByRole('searchbox')).toHaveValue('阅读');
+  expect(getInspirationFragments).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'organized', query: '阅读' }));
+});
+
+it('confirms deletion, supports cancellation and refreshes all loaded pages after removal', async () => {
+  const items = Array.from({ length: 21 }, (_, i) => ({ id: i + 1, content: `想法 ${i + 1}`, updated_at: 'v1' }));
+  getInspirationFragments.mockImplementation(async ({ offset, limit }) => ({
+    data: { items: items.slice(offset, offset + limit), next_offset: offset + limit < items.length ? offset + limit : null },
+  }));
+  deleteInspirationFragment.mockResolvedValueOnce({ error: '这条灵感已修改' }).mockImplementation(async (id) => {
+    items.splice(items.findIndex((row) => row.id === id), 1);
+    return { data: null, error: null };
+  });
+  render(<InspirationInbox />);
+  fireEvent.click(await screen.findByRole('button', { name: '加载更多' }));
+  const row = await screen.findByText('想法 15');
+  const requestRemoval = () => {
+    swipe(row);
+    fireEvent.click(screen.getByRole('button', { name: '删除灵感「想法 15」' }));
+  };
+  requestRemoval();
+  fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: '取消' }));
+  expect(deleteInspirationFragment).not.toHaveBeenCalled();
+  requestRemoval();
+  fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent('这条灵感已修改');
+  fireEvent.click(screen.getByRole('button', { name: '确认删除' }));
+  expect(await screen.findByText('想法 21')).toBeInTheDocument();
+  expect(deleteInspirationFragment).toHaveBeenLastCalledWith(15, 'v1');
+  expect(screen.queryByText('想法 15')).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '加载更多' })).not.toBeInTheDocument();
 });
 
 it('内联「AI 整理」留在当前页、不跳转，并调用后端整理接口后刷新列表', async () => {

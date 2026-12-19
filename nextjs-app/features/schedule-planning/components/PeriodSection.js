@@ -30,6 +30,10 @@ const parseDroppedTask = (dataTransfer) => {
 export default function PeriodSection({
   label,
   events,
+  allEvents,
+  preference,
+  agenda,
+  onReschedule,
   currentDate,
   expanded,
   composerOpen,
@@ -38,9 +42,6 @@ export default function PeriodSection({
   onCreateCustomEvent,
   onDropTask,
   onStatusToggle,
-  onPause,
-  onFinishSegment,
-  onContinue,
   onEdit,
   onDeleteEvent,
   onMoveStep,
@@ -84,11 +85,11 @@ export default function PeriodSection({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
       className={cn(
-        'space-y-4 border-b border-rule py-5 transition-colors',
+        'space-y-2 border-b border-rule py-3 transition-colors',
         isDragOver ? 'bg-paper-muted/70 outline outline-1 outline-ink/35' : ''
       )}
     >
-      <div className="flex items-center justify-between border-b border-rule pb-2.5">
+      <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <h2 className="font-display text-lg font-semibold tracking-tight text-ink">{label}</h2>
           <span className="font-mono text-xs tabular-nums text-ink-muted">{events.length}</span>
@@ -121,7 +122,8 @@ export default function PeriodSection({
       {composerOpen ? (
         <TemporaryEventComposer
           periodLabel={label}
-          periodEvents={events}
+          preference={preference}
+          allEvents={allEvents}
           targetDate={currentDate}
           onCancel={() => onToggleComposer(null)}
           onCreate={onCreateCustomEvent}
@@ -130,23 +132,25 @@ export default function PeriodSection({
 
       {expanded ? (
         events.length === 0 ? (
-          <div className="rounded-sm border border-dashed border-rule bg-paper-muted/50 px-4 py-6 text-center text-sm text-ink-muted">
-            暂无事项，可拖拽任务至此或点击右上角添加临时事项
-          </div>
+          !composerOpen ? <button type="button" onClick={() => onToggleComposer(label)}
+            className="min-h-12 w-full rounded-lg border border-dashed border-rule bg-paper-muted/30 px-3 text-sm text-ink-body hover:bg-paper-muted">
+            拖入任务或添加{label}事项
+          </button> : null
         ) : (
           <ol className="list-none p-0">
             {events.map((event, index) => (
               <ScheduleEventCard
                 key={event.id ?? `${event.title}-${index}`}
                 event={event}
+                issue={agenda.issues.get(event.id)}
+                focusLabel={agenda.today && agenda.focus?.id === event.id ? agenda.focusLabel : null}
+                onReschedule={onReschedule}
+                allEvents={allEvents}
                 currentDate={currentDate}
                 canMoveUp={index > 0}
                 canMoveDown={index < events.length - 1}
                 disabled={isEventMutating(event.id)}
                 onStatusToggle={onStatusToggle}
-                onPause={onPause}
-                onFinishSegment={onFinishSegment}
-                onContinue={onContinue}
                 onEdit={onEdit}
                 onDelete={onDeleteEvent}
                 onMoveStep={onMoveStep}

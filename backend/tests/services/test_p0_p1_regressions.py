@@ -251,11 +251,29 @@ def test_dailystats_unifies_completed_count_and_actual_hours():
             end_time=datetime.combine(target_day, time(10, 0)),
             actual_start_time=datetime.combine(target_day, time(9, 0)),
             actual_end_time=datetime.combine(date(2026, 5, 4), time(0, 30)),
-        )
+        ),
+        SimpleNamespace(
+            status=EventStatus.COMPLETED,
+            start_time=datetime.combine(target_day, time(10, 0)),
+            end_time=datetime.combine(target_day, time(11, 0)),
+            actual_start_time=None, actual_end_time=None,
+        ),
+        SimpleNamespace(
+            status=EventStatus.COMPLETED,
+            start_time=datetime.combine(target_day, time(11, 0)),
+            end_time=datetime.combine(target_day, time(12, 0)),
+            work_log={"completion": "segment", "elapsed_seconds": 900},
+        ),
+        SimpleNamespace(
+            status=EventStatus.CANCELED,
+            start_time=datetime.combine(target_day, time(13, 0)),
+            end_time=datetime.combine(target_day, time(14, 0)),
+        ),
     ]
 
     service.calculate_and_update_stats(user_id=7, stats_date=target_day)
 
     created_stats = service.dailystats_repo.create.call_args.kwargs["obj_in"]
-    assert created_stats.completed_events_count == 1
-    assert created_stats.actual_hours_sum > 0
+    assert created_stats.completed_events_count == 2
+    assert created_stats.estimated_hours_sum == 3
+    assert created_stats.actual_hours_sum == 15.75

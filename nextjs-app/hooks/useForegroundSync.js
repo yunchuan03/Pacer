@@ -27,10 +27,13 @@ export default function useForegroundSync(
   const needsRefreshRef = useRef(false);
   const lastCheckedAtRef = useRef(0);
   const inFlightRef = useRef(false);
+  const queuedRef = useRef(false);
 
   const checkAndSync = useCallback(
-    async ({ force = false } = {}) => {
-      if (!enabled || inFlightRef.current) {
+    async function check({ force = false } = {}) {
+      if (!enabled) return false;
+      if (inFlightRef.current) {
+        if (force) queuedRef.current = true;
         return false;
       }
       const now = Date.now();
@@ -57,8 +60,16 @@ export default function useForegroundSync(
         }
         lastRevisionRef.current = summary.revision;
         return false;
+      } catch {
+        // A failed refresh must not consume the revision or prevent recovery.
+        needsRefreshRef.current = true;
+        return false;
       } finally {
         inFlightRef.current = false;
+        if (queuedRef.current) {
+          queuedRef.current = false;
+          void check({ force: true });
+        }
       }
     },
     [enabled, minIntervalMs, refreshOnBaseline]
@@ -86,6 +97,13 @@ export default function useForegroundSync(
       void checkAndSync({ force: true });
     };
 
+    // A committed device snapshot should become visible even if it arrived
+    // while the initial IndexedDB revision was being read.
+    const handleWorkspaceSync = () => {
+      needsRefreshRef.current = true;
+      void checkAndSync({ force: true });
+    };
+    window.addEventListener('pathwise:workspace-synced', handleWorkspaceSync);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', handleFocus);
     window.addEventListener('online', handleOnline);
@@ -103,6 +121,8 @@ export default function useForegroundSync(
         : null;
 
     return () => {
+      queuedRef.current = false;
+      window.removeEventListener('pathwise:workspace-synced', handleWorkspaceSync);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('online', handleOnline);

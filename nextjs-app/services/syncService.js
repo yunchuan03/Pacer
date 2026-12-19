@@ -196,10 +196,17 @@ export async function fetchCloudState(stateKey) {
   if (existing && existing.fetchFn === currentFetch) {
     return existing.promise;
   }
+  // An offline reset removes the local conversation. Until its PUT lands, the
+  // outbox is the only record that an older server transcript was cleared.
+  const pending = key.startsWith('conversation:') ? readOutbox().get(key) : null;
   const encodedKey = key.split('/').map(encodeURIComponent).join('/');
   const entry = { fetchFn: currentFetch, promise: null };
   entry.promise = silentJsonFetch(`/sync/states/${encodedKey}`, { method: 'GET' })
     .then((data) => {
+      if (pending?.payload?.cleared === true &&
+          pending.client_updated_at >= Number(data?.client_updated_at ?? data?.payload?.savedAt ?? 0)) {
+        return { state_key: key, ...pending };
+      }
       if (!data || typeof data.state_key !== 'string') {
         return null;
       }

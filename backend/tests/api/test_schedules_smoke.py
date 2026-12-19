@@ -93,16 +93,7 @@ def _build_fake_schedule_service() -> Mock:
             updated_at=now,
         )
     ]
-    fake_service.manage_task_timer.return_value = {
-        "status": "ok",
-        "action": "start",
-        "task_id": 11,
-        "event_id": 3,
-        "event_status": "in_progress",
-        "actual_start_time": now,
-        "actual_end_time": None,
-        "total_elapsed_minutes": None,
-    }
+    fake_service.update_task_progress.return_value = {"action": "complete", "event_id": 3}
     return fake_service
 
 
@@ -135,7 +126,18 @@ def test_schedules_create_daily_smoke():
         user_id=7,
         schedule_date=date(2026, 4, 16),
         force_workday=False,
+        not_before=None,
     )
+
+
+def test_daily_schedule_accepts_local_start_time(monkeypatch):
+    service = _build_fake_schedule_service()
+    monkeypatch.setitem(app.dependency_overrides, get_schedule_service, lambda: service)
+    response = TestClient(app).post("/schedules/daily", params={
+        "schedule_date": "2026-04-16", "not_before": "2026-04-16T15:05:00",
+    })
+    assert response.status_code == 200
+    assert service.create_daily_schedule_for_user.call_args.kwargs["not_before"] == datetime(2026, 4, 16, 15, 5)
 
 
 def test_schedules_get_daily_returns_annotated_events():
@@ -208,50 +210,25 @@ def test_schedules_get_project_events_smoke():
     fake_service.get_project_events.assert_called_once_with(project_id=3, user_id=7)
 
 
-def test_schedules_control_timer_smoke():
+def test_schedules_progress_replaces_timer_routes(monkeypatch):
     fake_service = _build_fake_schedule_service()
-    app.dependency_overrides[get_schedule_service] = lambda: fake_service
-    try:
-        client = TestClient(app)
-        response = client.post(
-            "/schedules/tasks/11/timers",
-            params={"action": "start", "source_type": "task"},
-            headers={"X-User-Id": "7"},
-        )
-    finally:
-        app.dependency_overrides.clear()
-
+    monkeypatch.setitem(app.dependency_overrides, get_schedule_service, lambda: fake_service)
+    client = TestClient(app)
+    assert client.post("/schedules/tasks/11/timers", params={"action": "start"}).status_code == 404
+    response = client.post("/schedules/progress", json={
+        "action": "complete", "source_id": 11, "source_type": "task", "event_id": 3,
+    }, headers={"X-User-Id": "7"})
     assert response.status_code == 200
-    assert response.json()["event_status"] == "in_progress"
-    fake_service.manage_task_timer.assert_called_once_with(
-        task_id=11,
-        user_id=7,
-        action="start",
-        source_type="task",
-    )
+    assert response.json()["event_id"] == 3
+    user_id, progress = fake_service.update_task_progress.call_args.args
+    assert (user_id, progress.source_id, progress.event_id) == (7, 11, 3)
 
 
-def test_schedules_control_timer_passes_optional_event_id():
-    fake_service = _build_fake_schedule_service()
-    app.dependency_overrides[get_schedule_service] = lambda: fake_service
-    try:
-        client = TestClient(app)
-        response = client.post(
-            "/schedules/tasks/11/timers",
-            params={"action": "start", "source_type": "task", "event_id": 88},
-            headers={"X-User-Id": "7"},
-        )
-    finally:
-        app.dependency_overrides.clear()
-
-    assert response.status_code == 200
-    fake_service.manage_task_timer.assert_called_once_with(
-        task_id=11,
-        user_id=7,
-        action="start",
-        source_type="task",
-        event_id=88,
-    )
+def test_progress_rejects_missing_work_or_schedule():
+    client = TestClient(app)
+    source = {"source_id": 11, "source_type": "task"}
+    for body in ({"action": "remaining", "event_id": 3}, {"action": "complete"}, {"action": "defer", "event_id": 3}):
+        assert client.post("/schedules/progress", json={**source, **body}).status_code == 422
 
 
 def test_schedules_update_event_returns_400_on_invalid_transition():

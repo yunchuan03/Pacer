@@ -1,202 +1,104 @@
 'use client';
 
+import { useEffect, useState } from 'react';
+import { FiChevronRight } from 'react-icons/fi';
 import { TaskLaunchActions } from '@/components/tasks/TaskLaunchLink';
-
-import { useEffect, useMemo, useState } from 'react';
-import { FiCheckCircle, FiPlay, FiPlus } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import LiveStopwatch from './LiveStopwatch';
-import ScheduleTaskWorkActions, { canFinishTaskWork } from './ScheduleTaskWorkActions';
-import {
-  getDefaultPeriod,
-  isCompletedEvent,
-  isInProgressEvent,
-  toTimeInputValue,
-} from '../utils/scheduleEventUtils';
+import { finishTime } from '../utils/taskForecast';
+import { focusQueue } from '../utils/focusQueue';
+import { buildDayAgenda } from '../utils/dayAgenda';
+import { toTimeInputValue } from '../utils/scheduleEventUtils';
+import ScheduleQuickAdd from './ScheduleQuickAdd';
+import ScheduleTaskWorkActions from './ScheduleTaskWorkActions';
+
+function ActiveRoute({ plan, focus, onRoutes }) {
+  const { route, projects, forecasts, now } = plan;
+  const key = focus?.block?.key || (focus?.event && focus.event.source_type + ':' + focus.event.source_id);
+  const current = forecasts.get(key);
+  const destination = projects.find((project) => project.id === current?.task.project_id && route.ids.includes(project.id))
+    || projects.find((project) => route.ids.includes(project.id));
+  const phase = route.phaseId && [...forecasts.values()].filter((row) => row.task.phase_id === route.phaseId);
+  const name = route.phaseId ? phase[0]?.task.phase_title : destination?.name;
+  const end = route.phaseId ? (phase.length && phase.every((row) => row.finish) ? Math.max(...phase.map((row) => row.finish)) : null)
+    : destination?.finish;
+  return (
+    <div className="flex min-h-12 items-center justify-between gap-3 border-b border-rule text-xs text-ink-body">
+      <span className="min-w-0 break-words leading-5" aria-live="polite">
+        {name ? <><span className="font-medium text-moss">{name}</span>
+          {end ? ' · ' + (destination?.hasOutline && !route.phaseId ? '已展开任务' : '') + '预计' + finishTime(end, now) + ' 完成' : ' · 待重新安排'}
+        </> : '这条路线已没有待办'}
+      </span>
+      <button type="button" className="min-h-11 shrink-0 text-slate-ink" onClick={onRoutes}>换路线</button>
+    </div>
+  );
+}
 
 export default function MobileTodayFocusBar({
-  events = [],
-  currentDate,
-  onStatusToggle,
-  onPause,
-  onFinishSegment,
-  onCreateCustomEvent,
-  isEventMutating,
-  forceVisible = false,
+  events = [], currentDate, agenda, onStatusToggle, onCreateCustomEvent,
+  isEventMutating, forceVisible = false, plan, now = currentDate || new Date(), onReveal, onAdd, onIssues, onRoutes, disabled,
 }) {
-  const [isMobileViewport, setIsMobileViewport] = useState(Boolean(forceVisible));
-  const [quickTitle, setQuickTitle] = useState('');
-  const [submittingQuick, setSubmittingQuick] = useState(false);
-
+  const [visible, setVisible] = useState(forceVisible);
   useEffect(() => {
-    if (forceVisible) {
-      setIsMobileViewport(true);
-      return undefined;
-    }
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-      setIsMobileViewport(false);
-      return undefined;
-    }
-
-    const mediaQuery = window.matchMedia('(max-width: 1023px)');
-    const syncViewport = () => setIsMobileViewport(Boolean(mediaQuery.matches));
-    syncViewport();
-
-    if (typeof mediaQuery.addEventListener === 'function') {
-      mediaQuery.addEventListener('change', syncViewport);
-      return () => mediaQuery.removeEventListener('change', syncViewport);
-    }
-    mediaQuery.addListener?.(syncViewport);
-    return () => mediaQuery.removeListener?.(syncViewport);
+    if (forceVisible || !window.matchMedia) return;
+    const query = window.matchMedia('(max-width: 1023px)');
+    const update = () => setVisible(query.matches);
+    update();
+    query.addEventListener?.('change', update);
+    return () => query.removeEventListener?.('change', update);
   }, [forceVisible]);
 
-  const activeEvent = useMemo(
-    () => events.find((item) => isInProgressEvent(item)) || null,
-    [events]
-  );
-
-  const nextPendingEvent = useMemo(
-    () => events.find((item) => item.status === 'pending') || null,
-    [events]
-  );
-
-  const completedCount = useMemo(
-    () => events.filter((item) => isCompletedEvent(item)).length,
-    [events]
-  );
-
-  if (!isMobileViewport) {
-    return null;
-  }
-
-  const targetEvent = activeEvent || nextPendingEvent;
-  const isTargetMutating = targetEvent ? Boolean(isEventMutating?.(targetEvent.id)) : false;
-
-  const handleQuickCapture = async (event) => {
-    event.preventDefault();
-    const trimmed = quickTitle.trim();
-    if (!trimmed || submittingQuick) {
-      return;
-    }
-    setSubmittingQuick(true);
-    try {
-      const periodLabel = getDefaultPeriod(currentDate || new Date());
-      const ok = await onCreateCustomEvent?.({
-        title: trimmed,
-        description: '',
-        startTime: '',
-        endTime: '',
-        periodLabel,
-      });
-      if (ok !== false) {
-        setQuickTitle('');
-      }
-    } finally {
-      setSubmittingQuick(false);
-    }
-  };
+  if (!visible) return null;
+  const day = agenda || buildDayAgenda(events, currentDate, now);
+  const { focus, next } = focusQueue(day, plan, now);
+  const event = focus?.event;
+  const busy = disabled || (event && isEventMutating?.(event.id));
+  const label = focus?.start <= +now ? '现在' : focus?.block && focus.start - now < 5 * 60000 ? '现在可做' : '下一件';
+  const issues = day.issues.size;
+  const clock = (item) => toTimeInputValue(item.start) + '–' + toTimeInputValue(item.end);
 
   return (
-    <section
-      aria-label="手机端今日专注打卡"
-      className="space-y-3 rounded-xl border border-rule bg-paper-muted/60 p-4 lg:hidden"
-    >
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span
-            aria-hidden="true"
-            className={`h-2 w-2 rounded-full ${
-              activeEvent ? 'animate-pulse bg-seal' : 'bg-moss'
-            }`}
-          />
-          <span className="font-sans text-xs font-semibold tracking-[0.04em] text-ink">
-            {activeEvent ? '正在专注计时' : '今日打卡台'}
-          </span>
-        </div>
-        <span className="font-mono text-xs tabular-nums text-ink-muted">
-          已完成 {completedCount}/{events.length}
-        </span>
-      </div>
-
-      {targetEvent ? (
-        <div className="rounded-lg border border-rule bg-paper p-3.5">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0 flex-1 space-y-1">
-              <p className="text-[11px] font-medium text-ink-muted">
-                {activeEvent ? '当前进行中' : '下一件待办'}
-                {toTimeInputValue(targetEvent.start_time)
-                  ? ` · ${toTimeInputValue(targetEvent.start_time)}–${toTimeInputValue(targetEvent.end_time)}`
-                  : ''}
-              </p>
-              <h2 className="break-words text-base font-semibold leading-snug text-ink">
-                {targetEvent.title}
-              </h2>
-              <TaskLaunchActions link={targetEvent.launch_link} />
+    <section aria-label="当前专注" className="mx-auto w-full max-w-2xl">
+      {plan?.route && onRoutes ? <ActiveRoute plan={plan} focus={focus} onRoutes={onRoutes} /> : null}
+      <div className="flex min-h-[min(48dvh,26rem)] flex-col items-center justify-center gap-5 py-12 text-center sm:gap-6 sm:py-16">
+        {focus ? (
+          <>
+            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-sm text-ink-body">
+              <span className="inline-flex items-center gap-2">
+                <span aria-hidden="true" className="size-2 rounded-full bg-moss" />
+                {label}
+              </span>
+              {focus.start && focus.end ? <span className="tabular-nums text-ink-muted">{clock(focus)}</span> : null}
             </div>
-            {activeEvent ? (
-              <LiveStopwatch startTime={activeEvent.actual_start_time} workLog={activeEvent.work_log}
-                className="shrink-0 rounded-md border border-seal/30 bg-seal-soft px-2.5 py-1 font-mono text-sm font-semibold tabular-nums text-seal" />
-            ) : null}
-          </div>
-
-          <div className="mt-3 flex items-center gap-2">
-            {canFinishTaskWork(targetEvent) && onFinishSegment ? (
-              <ScheduleTaskWorkActions event={targetEvent} disabled={isTargetMutating} mobile onPause={onPause}
-                onFinishSegment={onFinishSegment} onStatusToggle={onStatusToggle} />
-            ) : <Button
-              type="button"
-              variant="primary"
-              disabled={isTargetMutating}
-              onClick={() => onStatusToggle?.(targetEvent)}
-              className={`min-h-[42px] flex-1 gap-2 rounded-lg text-sm ${
-                activeEvent
-                  ? 'border-moss bg-moss text-paper hover:bg-moss/90'
-                  : 'border-seal bg-seal text-paper hover:bg-seal/90'
-              }`}
-            >
-              {activeEvent ? (
-                <>
-                  <FiCheckCircle className="h-4 w-4" aria-hidden="true" />
-                  <span>完成打卡</span>
-                </>
-              ) : (
-                <>
-                  <FiPlay className="h-4 w-4" aria-hidden="true" />
-                  <span>开始计时</span>
-                </>
-              )}
-            </Button>}
-          </div>
-        </div>
-      ) : (
-        <div className="rounded-lg border border-dashed border-rule bg-paper px-3.5 py-2.5 text-center text-xs text-ink-muted">
-          今日暂无待办
-        </div>
-      )}
-
-      <form onSubmit={handleQuickCapture} className="flex items-center gap-2">
-        <Input
-          type="text"
-          variant="boxed"
-          aria-label="速记今日待办"
-          value={quickTitle}
-          onChange={(e) => setQuickTitle(e.target.value)}
-          placeholder="速记一条今日待办…"
-          className="min-h-[40px] flex-1 bg-paper text-sm"
-          disabled={submittingQuick}
-        />
-        <Button
-          type="submit"
-          variant="secondary"
-          size="sm"
-          disabled={submittingQuick || !quickTitle.trim()}
-          className="min-h-[40px] shrink-0 gap-1 rounded-lg px-3"
-        >
-          <FiPlus className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>记下</span>
-        </Button>
-      </form>
+            <h2 className="max-w-full break-words font-display text-[clamp(1.65rem,4vw,2.5rem)] font-semibold leading-snug tracking-tight text-ink">
+              {focus.title}
+            </h2>
+            {event?.launch_link ? <TaskLaunchActions link={event.launch_link} /> : null}
+            <ScheduleTaskWorkActions key={focus.block?.key ?? event?.id} focus event={event} block={focus.block}
+              disabled={busy} onStatusToggle={onStatusToggle} />
+          </>
+        ) : (
+          <>
+            <h2 className="font-display text-2xl font-medium tracking-tight text-ink sm:text-3xl">
+              {issues ? '之前有安排需要调整' : plan?.route ? '这条路线今天没有更多安排' : day.completed.length ? '今天的安排已完成' : '今天还有空闲'}
+            </h2>
+            {issues ? <Button type="button" onClick={onIssues} className="min-h-12 rounded-full px-6">查看待调整事项</Button>
+              : plan?.route && onRoutes ? <Button type="button" onClick={onRoutes} className="min-h-12 rounded-full px-6">查看今日路线</Button>
+              : onAdd ? <Button type="button" onClick={onAdd} className="min-h-12 rounded-full px-6">添加一件事</Button> : null}
+          </>
+        )}
+      </div>
+      {!plan?.route && next && onReveal ? (
+        <button type="button" onClick={() => onReveal(next)} className="flex min-h-16 w-full items-center gap-3 border-t border-rule py-4 text-left text-sm text-ink-body hover:text-ink">
+          <span className="shrink-0 text-xs text-ink-muted">接下来</span>
+          <span className="shrink-0 tabular-nums">{toTimeInputValue(next.start)}</span>
+          <span className="min-w-0 flex-1 truncate">{next.title}</span>
+          <FiChevronRight aria-hidden="true" className="shrink-0" />
+        </button>
+      ) : null}
+      {issues && focus && onIssues ? (
+        <button type="button" onClick={onIssues} className="min-h-11 text-xs text-ink-body underline-offset-4 hover:underline">{issues} 项待调整</button>
+      ) : null}
+      {onCreateCustomEvent ? <ScheduleQuickAdd currentDate={currentDate} events={events} onCreate={onCreateCustomEvent} /> : null}
     </section>
   );
 }

@@ -26,14 +26,14 @@ import {
   getIdeaTodoKey,
   removeCreatedCandidateProjectsFromState,
 } from '@/lib/pi-kernel/clientHelpers';
-import { createScheduleEvent } from '@/services/scheduleApi';
-import { formatScheduleTime } from '@/features/schedule-planning/utils/scheduleEventUtils';
+import { quickScheduleTodoForToday } from '@/features/schedule-planning/utils/scheduleTaskQuickAdd';
 import { getCurrentUserId } from '@/services/userSession';
 import {
   AI_CANDIDATE_PROJECT_CREATED_EVENT,
   aiDraftKeys,
 } from '@/utils/aiDraftStore';
 import { batchApproveCandidateProjects } from '../utils/batchApproveCandidates';
+import ClearTriageDialog from './ClearTriageDialog';
 
 const STARTER_PROMPTS = [
   '脑子有点乱，帮我把最近想做的事分出项目和琐事',
@@ -53,12 +53,6 @@ const PRIORITY_LABELS = {
   medium: '中优先',
   high: '高优先',
   urgent: '紧急',
-};
-
-const PERIOD_DEFAULT_HOUR = {
-  上午: 10,
-  下午: 15,
-  晚上: 20,
 };
 
 const ACTIVE_TOOL_LABELS = {
@@ -97,23 +91,6 @@ const formatMutationNotice = (mutation) => {
     return `已通过灵感助手删除项目 ${label}，项目列表已同步更新。`;
   }
   return '';
-};
-
-const resolveTodoTimeRange = (todo) => {
-  const now = new Date();
-  const start = new Date(now);
-  const periodHour = todo?.suggestedPeriod ? PERIOD_DEFAULT_HOUR[todo.suggestedPeriod] : null;
-
-  if (periodHour !== null && periodHour !== undefined) {
-    start.setHours(periodHour, 0, 0, 0);
-  } else {
-    const nextHalfHour = Math.ceil(now.getMinutes() / 30) * 30;
-    start.setMinutes(nextHalfHour, 0, 0);
-  }
-
-  const minutes = Math.max(15, Math.min(240, Number(todo?.estimatedMinutes) || 30));
-  const end = new Date(start.getTime() + minutes * 60 * 1000);
-  return { start, end };
 };
 
 export default function IdeaTriageWorkspace({
@@ -325,8 +302,7 @@ export default function IdeaTriageWorkspace({
     );
   };
 
-  const handleConfirmReset = () => {
-    clearDraftInput();
+  const handleConfirmReset = (options) => {
     setAddedTodoIds({});
     setAddingTodoIds({});
     setLocalCreatedProjectIds({});
@@ -334,7 +310,7 @@ export default function IdeaTriageWorkspace({
     setLocalRemovedTodoIds({});
     setConfirmResetOpen(false);
     setTodoNotice(null);
-    resetSession();
+    resetSession(options);
   };
 
   const handleDeleteCandidateProject = (project, index) => {
@@ -490,18 +466,7 @@ export default function IdeaTriageWorkspace({
     setTodoNotice(null);
     setAddingTodoIds((prev) => ({ ...prev, [todoKey]: true }));
     try {
-      const { start, end } = resolveTodoTimeRange(todo);
-      const { error: reqError } = await createScheduleEvent({
-        user_id: currentUserId,
-        title: todo.title,
-        description: todo.description || '来自 AI 灵感梳理的零散待办',
-        start_time: formatScheduleTime(start),
-        end_time: formatScheduleTime(end),
-        is_flexible: true,
-        source_type: 'custom',
-        source_id: null,
-        status: 'pending',
-      });
+      const { error: reqError, time } = await quickScheduleTodoForToday(todo, currentUserId);
 
       if (reqError) {
         setTodoNotice({ tone: 'error', text: `加入今日日程失败：${reqError}` });
@@ -521,7 +486,7 @@ export default function IdeaTriageWorkspace({
           };
         });
       }
-      setTodoNotice({ tone: 'success', text: `已将「${todo.title}」加入今日日程。` });
+      setTodoNotice({ tone: 'success', text: `已将「${todo.title}」安排在今天 ${time}。` });
     } finally {
       setAddingTodoIds((prev) => {
         const next = { ...prev };
@@ -540,48 +505,27 @@ export default function IdeaTriageWorkspace({
             {badge.label}
           </StatusBadge>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
-          {confirmResetOpen ? (
-            <>
-              <span className="text-xs text-ink-muted">确认清空对话与候选项？</span>
-              <Button
-                type="button"
-                variant="danger"
-                size="sm"
-                onClick={handleConfirmReset}
-                disabled={isBatchApproving}
-                className="shrink-0 rounded-lg text-xs"
-              >
-                确认清空
-              </Button>
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={() => setConfirmResetOpen(false)}
-                className="shrink-0 rounded-lg border border-rule/80 bg-paper text-xs"
-              >
-                取消
-              </Button>
-            </>
-          ) : (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => setConfirmResetOpen(true)}
-              disabled={
-                (safeMessages.length === 0 && !isStreaming && !hasConvergedOutput) ||
-                isBatchApproving
-              }
-              className="shrink-0 gap-1 rounded-lg border border-rule/80 bg-paper text-xs"
-            >
-              <FiTrash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>清空对话</span>
-            </Button>
-          )}
-        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => setConfirmResetOpen(true)}
+          disabled={(!safeMessages.length && !hasConvergedOutput) || isBatchApproving || isStreaming || isApproving}
+          className="shrink-0 gap-1 rounded-lg border border-rule/80 bg-paper text-xs"
+        >
+          <FiTrash2 className="h-3.5 w-3.5" aria-hidden="true" />
+          <span>{!safeMessages.length && (candidateProjects.length || looseTodos.length) ? '清空候选项' : '清空对话'}</span>
+        </Button>
       </div>
+      {confirmResetOpen ? (
+        <ClearTriageDialog
+          hasMessages={safeMessages.length > 0}
+          hasItems={candidateProjects.length + looseTodos.length > 0}
+          disabled={isStreaming || isBatchApproving || isApproving}
+          onConfirm={handleConfirmReset}
+          onCancel={() => setConfirmResetOpen(false)}
+        />
+      ) : null}
 
       {error ? (
         <InlineNotice tone="error" className="text-xs">
@@ -944,7 +888,7 @@ export default function IdeaTriageWorkspace({
                           type="button"
                           variant={isAdded ? 'ghost' : 'secondary'}
                           size="sm"
-                          disabled={isAdded || isAdding}
+                          disabled={isAdded || Object.keys(addingTodoIds).length > 0}
                           onClick={() => handleAddTodoToToday(todo, index)}
                           className={`min-h-[38px] flex-1 shrink-0 gap-1.5 rounded-lg sm:flex-none ${
                             isAdded ? 'border border-moss/30 bg-moss-soft text-moss' : ''

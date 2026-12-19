@@ -76,6 +76,28 @@ describe('TaskLibrary', () => {
     window.removeEventListener(TASK_ADD_EVENT, addListener);
   });
 
+  it('finds a nested task by name and can send it for automatic placement', () => {
+    mockUseUnscheduledTasks.mockReturnValue({
+      tasks: [
+        { id: 1, title: '开发工作台', project_name: '项目 A', subtasks: [{ id: 21, title: '对接 API' }] },
+        { id: 2, title: '修订文档', project_name: '项目 B' },
+      ],
+      loading: false, refetch: vi.fn(), removeTaskById: vi.fn(),
+    });
+    const add = vi.fn();
+    window.addEventListener(TASK_ADD_EVENT, add);
+    try {
+      render(<TaskLibrary />);
+      fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'api' } });
+      expect(screen.getByText('对接 API')).toBeVisible();
+      expect(screen.queryByText('修订文档')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '自动' }));
+      expect(add.mock.calls[0][0].detail).toMatchObject({ task: { kind: 'subtask', id: 21 }, period: null });
+    } finally {
+      window.removeEventListener(TASK_ADD_EVENT, add);
+    }
+  });
+
   it('can decompose a task from task library', async () => {
     const refetch = vi.fn();
     mockUseUnscheduledTasks.mockReturnValue({

@@ -108,9 +108,7 @@ def get_day_preferences(
     
     user_preferences_service = UserPreferencesV2Service(db)
     day_prefs = user_preferences_service.get_day_preferences(user_id=user_id, day_of_week=day_of_week)
-    if not day_prefs:
-        raise HTTPException(status_code=404, detail="未找到指定日期的偏好设置")
-    return day_prefs
+    return day_prefs or UserPreferencesV2(user_id=user_id).get_day_preferences(day_of_week)
 
 @router.get("/work-hours/{day_of_week}")
 def get_work_hours_for_day(

@@ -1,7 +1,7 @@
 import json
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,16 +18,17 @@ from app.db.repositories.project import ProjectRepository
 from app.db.repositories.subtask import SubtaskRepository
 from app.db.repositories.task import TaskRepository
 from app.db.utils import db_subtask_to_model, db_task_to_model
-from app.models.common import EventStatus, Priority, SourceType, TaskStatus, normalize_source_type
+from app.models.common import EventStatus, PhaseStatus, Priority, SourceType, TaskStatus, normalize_source_type
 from app.services.llm_client_factory import get_shared_openai_client
 from app.services.llm_config_resolver import resolve_llm_config
 
 logger = logging.getLogger(__name__)
 from app.models.schedule import (
     DailyScheduleResponse,
+    DayPlan,
     EventCreate,
     EventUpdate,
-    EventWorkLog,
+    TaskProgress,
     ProjectTimelineDay,
     ProjectTimelineResponse,
     ScheduleCandidate,
@@ -139,6 +140,120 @@ class ScheduleService:
         )
         return models
 
+    def planning_inputs(self, user_id: int, from_date: date) -> dict:
+        """A read-only snapshot. Both clients run the same rolling allocation on this data."""
+        midnight = datetime.combine(from_date, time.min)
+        preferences = self.user_preferences_service.get_user_preferences(user_id) or UserPreferencesV2(user_id=user_id)
+        tasks = self.task_repo.get_uncompleted_tasks(user_id=user_id, include_phases=True)
+        projects = {task.project_id: task.project for task in tasks}
+        phases = {(project.id, phase.id): phase for project in projects.values() for phase in project.phases}
+        outlines = {pid for (pid, _), phase in phases.items()
+                    if not phase.is_expanded and phase.status != PhaseStatus.COMPLETED}
+        blockers = self.task_repo.get_blocking_task_titles([task.id for task in tasks])
+        recorded = self.event_repo.segment_seconds_before(user_id, midnight)
+        items = []
+        for task in tasks:
+            project = task.project
+            phase = phases.get((project.id, task.phase_id))
+            kind = SourceType.SUBTASK if task.subtasks else SourceType.TASK
+            for source in task.subtasks or [task]:
+                if source.status == TaskStatus.COMPLETED:
+                    continue
+                items.append({
+                    "id": source.id, "kind": kind, "title": source.title,
+                    "description": source.description, "estimated_hours": source.estimated_hours,
+                    "remaining_minutes": source.remaining_minutes, "defer_until": source.defer_until,
+                    "project_id": project.id, "project_name": project.name,
+                    "priority": project.priority, "start_date": project.start_date, "end_date": project.end_date,
+                    "phase_id": phase.id if phase else None, "phase_title": phase.title if phase else None,
+                    "phase_order": phase.order if phase else None,
+                    "phase_deliverable": phase.deliverable if phase else None,
+                    "project_has_outline": project.id in outlines,
+                    "parent_order": task.order, "order": source.order, "blocking_tasks": blockers.get(task.id, []),
+                    "previous_seconds": recorded.get((kind, source.id), 0),
+                })
+        events = self.event_repo.get_by_user_and_date_range(
+            user_id=user_id, start_time=midnight, end_time=datetime.max,
+        )
+        return {
+            "tasks": items, "daily_preferences": preferences.daily_preferences,
+            "auto_schedule_enabled": preferences.auto_schedule_enabled,
+            "default_task_duration": preferences.default_task_duration,
+            "events": [{
+                "id": event.id, "source_type": event.source_type, "source_id": event.source_id,
+                "start_time": event.start_time, "end_time": event.end_time, "status": event.status,
+                "work_log": event.work_log, "started": bool(event.actual_start_time),
+            } for event in events if event.status != EventStatus.CANCELED],
+            "habits": [{
+                "id": habit.id, "repeat_days": habit.repeat_days,
+                "start_time": habit.start_time, "end_time": habit.end_time,
+            } for habit in self.habit_repo.get_by_user(user_id=user_id)],
+        }
+
+    def fix_planned_blocks(self, user_id: int, plan: DayPlan) -> DailyScheduleResponse:
+        """Validate the whole selection against the live calendar before a single batch write."""
+        day = plan.schedule_date
+        earliest = plan.not_before.replace(tzinfo=None)
+        self.event_repo.lock_calendar(user_id)
+        pref = self._get_day_preference(self._build_preferences_map(user_id), day)
+        def read_calendar():
+            return self.event_repo.get_by_user_and_date_range(
+                user_id=user_id, start_time=datetime.combine(day, time.min), end_time=datetime.combine(day, time.max),
+            )
+
+        existing = read_calendar()
+        habits = [event for event in self._generate_habit_events(user_id, day, existing) if event.start_time >= earliest]
+        windows = self._build_work_windows(day, pref)
+        busy = [(datetime.combine(day, pause.start_time), datetime.combine(day, pause.end_time)) for pause in pref.break_slots]
+        remaining = timedelta(hours=self._get_day_capacity_hours(pref))
+        for event in [*existing, *habits]:
+            if event.status == EventStatus.CANCELED:
+                continue
+            if event.source_type in (SourceType.TASK, SourceType.SUBTASK):
+                log = getattr(event, "work_log", None) or {}
+                if event.start_time.date() == day:
+                    remaining -= timedelta(minutes=int(log.get("elapsed_seconds") or 0) // 60)
+                if event.status == EventStatus.COMPLETED:
+                    continue
+                end = min(event.end_time, datetime.combine(day + timedelta(days=1), time.min))
+                remaining -= max(timedelta(), end - max(event.start_time, earliest, datetime.combine(day, time.min)))
+            busy.append((event.start_time, event.end_time))
+
+        seen = set()
+        approved = []
+        for block in plan.blocks:
+            start, end = block.start_time.replace(tzinfo=None), block.end_time.replace(tzinfo=None)
+            key = (block.source_type, block.source_id)
+            if (key in seen or start < earliest or end - start < timedelta(minutes=15)
+                    or end - start > remaining or self._is_rest_day(pref)
+                    or not any(left <= start < end <= right for left, right in windows)
+                    or any(start < right and end > left for left, right in busy)):
+                raise ValueError("可用时间已变化，请查看更新后的安排。")
+            source = (self.subtask_repo if block.source_type == "subtask" else self.task_repo).get(id=block.source_id)
+            if not source:
+                raise ValueError("任务已移除，请重新查看安排。")
+            if source.defer_until and start < source.defer_until:
+                raise ValueError("任务已推迟，请刷新后重新安排。")
+            if source.remaining_minutes and end - start > timedelta(minutes=max(15, source.remaining_minutes)):
+                raise ValueError("剩余工作量已变化，请刷新后重新安排。")
+            request = EventCreate(
+                user_id=user_id, title=source.title, description=source.description, start_time=start, end_time=end,
+                source_type=block.source_type, source_id=block.source_id, is_flexible=False,
+            )
+            self._validate_task_placement(request)
+            seen.add(key)
+            busy.append((start, end))
+            remaining -= end - start
+            approved.append(request)
+
+        to_create = approved + (habits if plan.include_habits else [])
+        created = self.event_repo.create_multi(events_in=to_create) if to_create else []
+        summary = {"scheduled_count": len(approved), "habit_count": len(created) - len(approved)}
+        result = self._annotate_schedule_events(read_calendar(), created, summary)
+        if created:
+            self._refresh_daily_stats_for_date(user_id=user_id, target_date=day)
+        return DailyScheduleResponse(user_id=user_id, schedule_date=day, events=result, scheduling_summary=summary)
+
     def get_daily_schedule_with_annotations(self, user_id: int, schedule_date: date) -> List[Any]:
         events = self.get_daily_schedule_by_date(user_id=user_id, schedule_date=schedule_date)
         return self._annotate_schedule_events(events, [], {})
@@ -148,11 +263,13 @@ class ScheduleService:
         user_id: int,
         schedule_date: date,
         force_workday: bool = False,
+        not_before: Optional[datetime] = None,
     ) -> DailyScheduleResponse:
         result = self._internal_generate_daily_schedule(
             user_id=user_id,
             schedule_date=schedule_date,
             force_workday=force_workday,
+            not_before=not_before,
         )
         return DailyScheduleResponse(
             user_id=result.user_id,
@@ -185,54 +302,6 @@ class ScheduleService:
     def mark_task_complete(self, task_id: int) -> Optional[Task]:
         return self.task_service.update_task_status(task_id, TaskStatus.COMPLETED)
 
-    def _resolve_timer_event(
-        self,
-        *,
-        task_id: int,
-        user_id: int,
-        source_type: Optional[str] = None,
-        event_id: Optional[int] = None,
-    ) -> EventDB:
-        if event_id is not None:
-            event = self.event_repo.get(id=event_id)
-            if not event or event.user_id != user_id:
-                raise ValueError("未找到可计时的日程事项")
-            if event.source_id != task_id:
-                raise ValueError("日程事项与目标任务不匹配")
-            if source_type and self._resolve_event_source(event)[0] != source_type:
-                raise ValueError("日程事项与目标类型不匹配")
-            return event
-
-        normalized_source_type = normalize_source_type(source_type, default="")
-        event = None
-
-        if normalized_source_type in ("", SourceType.TASK.value):
-            event = self.event_repo.get_latest_by_source(
-                user_id=user_id,
-                source_type=SourceType.TASK,
-                source_id=task_id,
-            )
-
-        if not event and normalized_source_type in ("", SourceType.SUBTASK.value):
-            subtask = self.subtask_repo.get(id=task_id)
-            if subtask:
-                event = self.event_repo.get_latest_by_source(
-                    user_id=user_id,
-                    source_type=SourceType.SUBTASK,
-                    source_id=task_id,
-                )
-
-        if not event and normalized_source_type in ("", SourceType.HABIT.value):
-            event = self.event_repo.get_latest_by_source(
-                user_id=user_id,
-                source_type=SourceType.HABIT,
-                source_id=task_id,
-            )
-
-        if not event:
-            raise ValueError("未找到可计时的日程事项")
-        return event
-
     def _normalize_event_status(self, status: Any) -> EventStatus:
         raw = status.value if hasattr(status, "value") else status
         normalized = str(raw or EventStatus.PENDING.value).strip().lower()
@@ -241,55 +310,15 @@ class ScheduleService:
         except ValueError as error:
             raise ValueError(f"不支持的日程状态: {status}") from error
 
-    def _apply_event_status_transition(
-        self,
-        event: EventDB,
-        target_status: EventStatus,
-        *,
-        now: Optional[datetime] = None,
-        explicit_actual_start: Optional[datetime] = None,
-        explicit_actual_end: Optional[datetime] = None,
-        via_timer_action: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """统一校验事件状态迁移并计算实际起止时间戳。"""
-        current_status = self._normalize_event_status(getattr(event, "status", EventStatus.PENDING))
-        current_time = now or datetime.now()
-
-        if via_timer_action == "pause" and current_status == EventStatus.COMPLETED:
-            raise ValueError("已完成的日程事项不支持暂停，如需重开请使用开始")
-
-        if current_status == EventStatus.CANCELED and target_status != EventStatus.CANCELED:
-            if via_timer_action:
-                raise ValueError("已取消的日程事项无法操作计时器")
-            if target_status in (EventStatus.IN_PROGRESS, EventStatus.COMPLETED):
-                raise ValueError("已取消的日程事项不能直接流转为进行中或已完成")
-
-        updates: Dict[str, Any] = {"status": target_status}
-        existing_actual_start = getattr(event, "actual_start_time", None)
-
-        if target_status == EventStatus.IN_PROGRESS:
-            if explicit_actual_start is not None:
-                updates["actual_start_time"] = explicit_actual_start
-            elif not existing_actual_start or current_status == EventStatus.COMPLETED:
-                updates["actual_start_time"] = current_time
-            updates["actual_end_time"] = None
-        elif target_status == EventStatus.PENDING:
-            updates["actual_end_time"] = None
-            if explicit_actual_start is not None:
-                updates["actual_start_time"] = explicit_actual_start
-        elif target_status == EventStatus.COMPLETED:
-            if explicit_actual_start is not None:
-                updates["actual_start_time"] = explicit_actual_start
-            elif not existing_actual_start:
-                updates["actual_start_time"] = current_time
-            prior_end = getattr(event, "actual_end_time", None) if current_status == EventStatus.COMPLETED else None
-            updates["actual_end_time"] = explicit_actual_end or prior_end or current_time
-        elif target_status == EventStatus.CANCELED:
-            if explicit_actual_start is not None:
-                updates["actual_start_time"] = explicit_actual_start
-            if explicit_actual_end is not None:
-                updates["actual_end_time"] = explicit_actual_end
-
+    @staticmethod
+    def _status_updates(event: EventDB, status: EventStatus) -> dict:
+        if event.status == EventStatus.CANCELED and status in (EventStatus.IN_PROGRESS, EventStatus.COMPLETED):
+            raise ValueError("已取消的日程事项不能直接流转为进行中或已完成")
+        updates = {"status": status}
+        # Old open intervals have no trustworthy end. Keep only the seconds already saved.
+        log = getattr(event, "work_log", None)
+        if isinstance(log, dict) and not log.get("completion"):
+            updates["work_log"] = {**log, "resumed_at": None, "completion": "task" if status == EventStatus.COMPLETED else None}
         return updates
 
     def _update_event(self, event: EventDB, updates: dict) -> EventDB:
@@ -307,96 +336,65 @@ class ScheduleService:
                     apply_status(source, TaskStatus(target_status.value), current_event_id=event.id)
         return self.event_repo.update(db_obj=event, obj_in=updates)
 
-    def manage_task_timer(
-        self,
-        task_id: int,
-        user_id: int,
-        action: str,
-        source_type: Optional[str] = None,
-        event_id: Optional[int] = None,
-    ):
-        action_status_map = {
-            "start": EventStatus.IN_PROGRESS,
-            "pause": EventStatus.PENDING,
-            "stop": EventStatus.COMPLETED,
-            "finish_segment": EventStatus.COMPLETED,
-        }
-        target_status = action_status_map.get(action)
-        if target_status is None:
-            raise ValueError("不支持的计时动作")
-
+    def update_task_progress(self, user_id: int, progress: TaskProgress) -> dict:
+        """Resolve a suggestion or a reservation atomically with the task and its parent."""
         self.event_repo.lock_calendar(user_id)
-        event = self._resolve_timer_event(
-            task_id=task_id,
-            user_id=user_id,
-            source_type=source_type,
-            event_id=event_id,
-        )
-        resolved_type, _ = self._resolve_event_source(event)
-        linked_task = resolved_type in (SourceType.TASK.value, SourceType.SUBTASK.value) and event.source_id is not None
-        old_log = getattr(event, "work_log", None)
-        log = EventWorkLog.model_validate(old_log) if linked_task and isinstance(old_log, dict) else EventWorkLog()
-        if action == "finish_segment" and (not linked_task or not event.actual_start_time):
-            raise ValueError("开始任务计时后，才能结束本段")
-        if log.completion and action in ("start", "pause"):
-            raise ValueError("本段已记录，请续排下一段")
-
-        if log.completion == "task" or (log.completion == "segment" and action == "finish_segment"):
-            updated_event = event
+        subtask = progress.source_type == "subtask"
+        source = (self.subtask_repo if subtask else self.task_repo).get(id=progress.source_id)
+        task = source.task if source and subtask else source
+        if not task or task.project.user_id != user_id:
+            raise ValueError("找不到对应的项目任务")
+        event = None
+        if progress.event_id:
+            event = self.event_repo.get(id=progress.event_id)
+            if (not event or event.user_id != user_id or event.source_id != source.id
+                    or self._resolve_event_source(event)[0] != progress.source_type
+                    or event.status not in (EventStatus.PENDING, EventStatus.IN_PROGRESS)):
+                raise ValueError("日程已变化，请刷新后重试。")
         else:
-            now = datetime.now().astimezone()
-            updates = self._apply_event_status_transition(
-                event, target_status, now=now.replace(tzinfo=None), via_timer_action=action,
+            suggestion = EventCreate(
+                user_id=user_id, title=source.title, description=source.description,
+                source_type=progress.source_type, source_id=source.id,
+                start_time=progress.start_time, end_time=progress.end_time,
             )
-            if linked_task and (action == "start" or event.actual_start_time):
-                if log.planned_seconds is None:
-                    log.planned_seconds = max(0, int((event.end_time - event.start_time).total_seconds()))
-                    if event.actual_start_time and event.status == EventStatus.IN_PROGRESS:
-                        log.resumed_at = event.actual_start_time.astimezone()
-                instant = now.astimezone(timezone.utc)
-                if action == "start":
-                    log.resumed_at = log.resumed_at or instant
+            self._validate_task_placement(suggestion)
+            if source.defer_until and progress.start_time < source.defer_until:
+                raise ValueError("任务已推迟，请刷新后重试。")
+            if progress.action == "complete":
+                event = EventDB(**suggestion.model_dump())
+                self.db.add(event)
+                self.db.flush()
+
+        complete = progress.action == "complete"
+        if complete:
+            apply = self.task_service.apply_subtask_status if subtask else self.task_service.apply_task_status
+            apply(source, TaskStatus.COMPLETED, current_event_id=event.id)
+            for key, value in self._status_updates(event, EventStatus.COMPLETED).items():
+                setattr(event, key, value)
+        else:
+            if task.status == TaskStatus.COMPLETED or source.status == TaskStatus.COMPLETED:
+                raise ValueError("任务已完成，请刷新后重试。")
+            if progress.action == "remaining":
+                source.remaining_minutes = progress.remaining_minutes
+                apply = self.task_service.apply_subtask_status if subtask else self.task_service.apply_task_status
+                apply(source, TaskStatus.IN_PROGRESS)
+            source.defer_until = progress.defer_until
+            if event:
+                # Release this slot only. Historical work stays visible as a partial record.
+                if (event.work_log or {}).get("elapsed_seconds"):
+                    event.status = EventStatus.COMPLETED
+                    event.work_log = {**event.work_log, "resumed_at": None, "completion": "segment"}
                 else:
-                    log.close_interval(instant)
-                    if target_status == EventStatus.COMPLETED:
-                        log.completion = "segment" if action == "finish_segment" else "task"
-                updates["work_log"] = log.model_dump(mode="json")
-
-            if action == "finish_segment":
-                updated_event = self.event_repo.update(db_obj=event, obj_in=updates)
-            else:
-                updated_event = self._update_event(event, updates)
-
-        if getattr(updated_event, "start_time", None):
-            self._refresh_daily_stats_for_date(user_id=user_id, target_date=updated_event.start_time.date())
-
-        total_elapsed_minutes = None
-        saved_log = getattr(updated_event, "work_log", None)
-        if isinstance(saved_log, dict) and saved_log.get("completion"):
-            total_elapsed_minutes = saved_log["elapsed_seconds"] // 60
-        elif updated_event.actual_start_time and updated_event.actual_end_time:
-            total_elapsed_minutes = max(
-                int((updated_event.actual_end_time - updated_event.actual_start_time).total_seconds() // 60),
-                0,
-            )
-
-        phase_completion = (
-            self._check_phase_completion_for_event(updated_event)
-            if action == "stop"
-            else {}
-        )
-
+                    event.status = EventStatus.CANCELED
+                    if event.work_log:
+                        event.work_log = {**event.work_log, "resumed_at": None}
+        self.db.commit()
+        if event:
+            self._refresh_daily_stats_for_date(user_id=user_id, target_date=event.start_time.date())
         return {
-            "status": "ok",
-            "action": action,
-            "task_id": task_id,
-            "event_id": updated_event.id,
-            "event_status": getattr(updated_event.status, "value", updated_event.status),
-            "actual_start_time": updated_event.actual_start_time,
-            "actual_end_time": updated_event.actual_end_time,
-            "work_log": saved_log if isinstance(saved_log, dict) else None,
-            "total_elapsed_minutes": total_elapsed_minutes,
-            **phase_completion,
+            "action": progress.action, "event_id": event.id if event else None,
+            "remaining_minutes": source.remaining_minutes, "defer_until": source.defer_until,
+            **(self._check_phase_completion_for_event(event) if complete else {}),
         }
 
     def _check_phase_completion_for_event(self, event: EventDB) -> Dict[str, Any]:
@@ -442,7 +440,8 @@ class ScheduleService:
             self.event_repo.lock_calendar(user_id)
             if idempotency_key:
                 existing = self.event_repo.get_created_event(user_id, idempotency_key)
-                if existing and existing.start_time.date() == event.start_time.date() and existing.status != EventStatus.CANCELED:
+                if (existing and existing.start_time.date() == event.start_time.date()
+                        and existing.status != EventStatus.CANCELED and (existing.work_log or {}).get("completion") != "segment"):
                     return self._annotate_schedule_events([existing], [], {})[0]
                 if existing:
                     idempotency_key = None
@@ -480,58 +479,6 @@ class ScheduleService:
     def get_schedule_event(self, event_id: int) -> Optional[EventDB]:
         return self.event_repo.get(id=event_id)
 
-    def continue_task_event(self, event_id: int, user_id: int, not_before: datetime) -> EventDB:
-        self.event_repo.lock_calendar(user_id)
-        original = self.event_repo.get(id=event_id)
-        if not original or original.user_id != user_id or (original.work_log or {}).get("completion") != "segment":
-            raise ValueError("请先结束任务的当前时段")
-
-        continuation = self.event_repo.get_continuation(user_id, event_id)
-        if continuation:
-            return self._annotate_schedule_events([continuation], [], {})[0]
-
-        source_type, _ = self._resolve_event_source(original)
-        if source_type not in (SourceType.TASK.value, SourceType.SUBTASK.value) or original.source_id is None:
-            raise ValueError("只有项目任务可续排")
-        earliest = not_before.replace(tzinfo=None)
-        booked = self.event_repo.get_open_placements(
-            user_id=user_id, source_type=SourceType(source_type), source_ids=[original.source_id],
-            since=datetime.combine(earliest.date(), time.min),
-        )
-        if booked:
-            return self._annotate_schedule_events([booked[0]], [], {})[0]
-
-        seconds = original.work_log.get("planned_seconds") or int((original.end_time - original.start_time).total_seconds())
-        duration = timedelta(seconds=max(15 * 60, seconds))
-        preferences = self._build_preferences_map(user_id)
-        for offset in range(DEFAULT_TIMELINE_DAYS):
-            day = earliest.date() + timedelta(days=offset)
-            preference = self._get_day_preference(preferences, day)
-            if self._is_rest_day(preference):
-                continue
-            events = self.event_repo.get_by_user_and_date_range(
-                user_id=user_id, start_time=datetime.combine(day, time.min), end_time=datetime.combine(day, time.max),
-            )
-            occupied = [event for event in events if event.status != EventStatus.CANCELED]
-            occupied += self._generate_habit_events(user_id, day, occupied)
-            for start, end in sorted(self._find_free_time_slots(occupied, day, preference)):
-                start = max(start, earliest)
-                end = min(end, start + duration)
-                if end - start < timedelta(minutes=15):
-                    continue
-                request = EventCreate(
-                    user_id=user_id, title=original.title, description=original.description,
-                    start_time=start, end_time=end, is_flexible=True,
-                    source_type=source_type, source_id=original.source_id,
-                )
-                self._validate_task_placement(request)
-                placement = self.event_repo.create(obj_in={
-                    **request.model_dump(), "work_log": {"continued_from": event_id},
-                })
-                self._refresh_daily_stats_for_date(user_id=user_id, target_date=day)
-                return self._annotate_schedule_events([placement], [], {})[0]
-        raise ValueError("未来两周没有合适的工作空档")
-
     def get_all_schedule_events_by_user(self, user_id: int) -> List[EventDB]:
         return self.event_repo.get_by_user(user_id=user_id)
 
@@ -554,13 +501,7 @@ class ScheduleService:
         target_status: Optional[EventStatus] = None
         if "status" in update_data and update_data["status"] is not None:
             target_status = self._normalize_event_status(update_data["status"])
-            transition_updates = self._apply_event_status_transition(
-                db_event,
-                target_status,
-                explicit_actual_start=update_data.get("actual_start_time"),
-                explicit_actual_end=update_data.get("actual_end_time"),
-            )
-            update_data.update(transition_updates)
+            update_data.update(self._status_updates(db_event, target_status))
 
         updated_event = self._update_event(db_event, update_data)
 
@@ -572,11 +513,17 @@ class ScheduleService:
                 self._refresh_daily_stats_for_date(user_id=user_id, target_date=updated_date)
         return self._annotate_schedule_events([updated_event], [], {})[0] if updated_event else None
 
-    def delete_schedule_event(self, event_id: int, user_id: int) -> Optional[EventDB]:
+    def delete_schedule_event(self, event_id: int, user_id: int, only_unstarted: bool = False) -> Optional[EventDB]:
         self.event_repo.lock_calendar(user_id)
         db_event = self.event_repo.get(id=event_id)
         if not db_event or db_event.user_id != user_id:
             return None
+        if only_unstarted and (
+            db_event.status != EventStatus.PENDING or db_event.actual_start_time
+            or db_event.source_type not in (SourceType.TASK, SourceType.SUBTASK)
+            or (db_event.work_log or {}).get("elapsed_seconds")
+        ):
+            raise ValueError("只能解除尚未开始的项目任务，请刷新日程。")
         original_date = db_event.start_time.date() if db_event.start_time else None
         deleted_event = self.event_repo.remove(id=event_id)
         if original_date:
@@ -830,6 +777,7 @@ class ScheduleService:
         user_id: int,
         schedule_date: date,
         force_workday: bool = False,
+        not_before: Optional[datetime] = None,
     ) -> GeneratedScheduleResult:
         start_of_day = datetime.combine(schedule_date, datetime.min.time())
         end_of_day = datetime.combine(schedule_date, datetime.max.time())
@@ -864,11 +812,27 @@ class ScheduleService:
         existing_events = self.event_repo.get_by_user_and_date_range(
             user_id=user_id, start_time=start_of_day, end_time=end_of_day,
         )
-        habit_events_to_create = self._generate_habit_events(user_id, schedule_date, existing_events)
+        # Planned times are local wall times. The device may be in a different zone from the server.
+        earliest = not_before.replace(tzinfo=None) if not_before else start_of_day
+        habit_events_to_create = [
+            habit for habit in self._generate_habit_events(user_id, schedule_date, existing_events)
+            if habit.start_time >= earliest
+        ]
         all_current_events = sorted(existing_events + habit_events_to_create, key=lambda event: event.start_time)
         summary["forced_workday"] = rest_day_override_applied
-        free_slots = self._find_free_time_slots(all_current_events, schedule_date, day_pref)
-        has_work_windows = bool(self._build_work_windows(schedule_date, day_pref))
+        free_slots = [
+            (max(start, earliest), end)
+            for start, end in self._find_free_time_slots(all_current_events, schedule_date, day_pref)
+            if end > earliest
+        ]
+        has_work_windows = not self._is_rest_day(day_pref) and bool(self._build_work_windows(schedule_date, day_pref))
+        booked_tasks = [
+            event for event in existing_events
+            if event.source_type in (SourceType.TASK, SourceType.SUBTASK)
+        ]
+        used_hours = self._compute_occupied_hours_by_date(booked_tasks, schedule_date, 1).get(schedule_date, 0)
+        capacity = max(0, self._get_day_capacity_hours(day_pref) - used_hours)
+        summary["habit_count"] = len(habit_events_to_create)
         scheduled_events_to_create, summary = self._schedule_candidates_in_slots(
             user_id=user_id,
             schedule_date=schedule_date,
@@ -876,6 +840,7 @@ class ScheduleService:
             free_slots=free_slots,
             summary=summary,
             has_work_windows=has_work_windows,
+            remaining_capacity=timedelta(hours=capacity),
         )
 
         all_events_to_create = habit_events_to_create + scheduled_events_to_create
@@ -912,7 +877,9 @@ class ScheduleService:
             end_time = datetime.combine(target_date, habit.end_time)
 
             has_conflict = any(
-                event.start_time < end_time and event.end_time > start_time for event in existing_events
+                (event.source_type == SourceType.HABIT and event.source_id == habit.id)
+                or (event.status != EventStatus.CANCELED and event.start_time < end_time and event.end_time > start_time)
+                for event in [*existing_events, *habit_events]
             )
             if has_conflict:
                 continue
@@ -991,7 +958,8 @@ class ScheduleService:
                             source_id=subtask.id,
                             title=subtask.title,
                             description=subtask.description,
-                            estimated_hours=self._to_float(subtask.estimated_hours, fallback=1.0),
+                            estimated_hours=self._remaining_hours(subtask),
+                            defer_until=getattr(subtask, "defer_until", None),
                             project_id=task.project_id,
                             project_name=project_name,
                             project_priority=project_priority,
@@ -1009,8 +977,8 @@ class ScheduleService:
             if getattr(task, "subtasks", []):
                 continue
 
-            estimated_minutes = int(round(self._to_float(task.estimated_hours, fallback=1.0) * 60))
-            if not dependency_blocked and estimated_minutes > DEFAULT_DECOMPOSITION_THRESHOLD_MINUTES:
+            estimated_minutes = int(round(self._remaining_hours(task) * 60))
+            if not dependency_blocked and not getattr(task, "remaining_minutes", None) and estimated_minutes > DEFAULT_DECOMPOSITION_THRESHOLD_MINUTES:
                 fallback_reason = "AI 拆分失败，回退为临时工作块"
                 if auto_decomposition_attempts < MAX_AUTO_DECOMPOSITIONS_PER_RUN:
                     auto_decomposition_attempts += 1
@@ -1029,7 +997,8 @@ class ScheduleService:
                                     source_id=subtask.id,
                                     title=subtask.title,
                                     description=subtask.description,
-                                    estimated_hours=self._to_float(subtask.estimated_hours, fallback=1.0),
+                                    estimated_hours=self._remaining_hours(subtask),
+                                    defer_until=getattr(subtask, "defer_until", None),
                                     project_id=task.project_id,
                                     project_name=project_name,
                                     project_priority=project_priority,
@@ -1047,7 +1016,7 @@ class ScheduleService:
                     fallback_reason = "本次排程跳过额外 AI 拆分，回退为临时工作块"
 
                 fallback_count += 1
-                block_hours = max(DEFAULT_TEMP_BLOCK_MINUTES / 60, min(self._to_float(task.estimated_hours, fallback=1.0), day_capacity_hours or 1))
+                block_hours = max(DEFAULT_TEMP_BLOCK_MINUTES / 60, min(self._remaining_hours(task), day_capacity_hours or 1))
                 candidates.append(
                     ScheduleCandidate(
                         source_type=SourceType.TASK,
@@ -1055,6 +1024,7 @@ class ScheduleService:
                         title=task.title,
                         description=task.description,
                         estimated_hours=block_hours,
+                        defer_until=getattr(task, "defer_until", None),
                         project_id=task.project_id,
                         project_name=project_name,
                         project_priority=project_priority,
@@ -1075,7 +1045,8 @@ class ScheduleService:
                     source_id=task.id,
                     title=task.title,
                     description=task.description,
-                    estimated_hours=self._to_float(task.estimated_hours, fallback=1.0),
+                    estimated_hours=self._remaining_hours(task),
+                    defer_until=getattr(task, "defer_until", None),
                     project_id=task.project_id,
                     project_name=project_name,
                     project_priority=project_priority,
@@ -1138,6 +1109,7 @@ class ScheduleService:
         free_slots: List[Tuple[datetime, datetime]],
         summary: Dict[str, Any],
         has_work_windows: bool = True,
+        remaining_capacity: Optional[timedelta] = None,
     ) -> Tuple[List[EventCreate], Dict[str, Any]]:
         task_events: List[EventCreate] = []
         summary.setdefault("focus_project_target_hours", 0.0)
@@ -1160,9 +1132,11 @@ class ScheduleService:
                 ready_candidates.append(candidate)
 
         def try_place(candidate: ScheduleCandidate) -> bool:
+            nonlocal remaining_capacity
             duration = timedelta(minutes=max(int(round(candidate.estimated_hours * 60)), 15))
             for index, (slot_start, slot_end) in enumerate(free_slots):
-                if slot_start + duration > slot_end:
+                slot_start = max(slot_start, candidate.defer_until or slot_start)
+                if slot_start + duration > slot_end or (remaining_capacity is not None and duration > remaining_capacity):
                     continue
 
                 task_events.append(
@@ -1180,6 +1154,8 @@ class ScheduleService:
 
                 next_slot_start = slot_start + duration + timedelta(minutes=DEFAULT_BUFFER_MINUTES)
                 free_slots[index] = (min(next_slot_start, slot_end), slot_end)
+                if remaining_capacity is not None:
+                    remaining_capacity -= duration
                 summary["scheduled_count"] += 1
                 return True
 
@@ -1192,12 +1168,15 @@ class ScheduleService:
                 best_index = None
                 best_span = timedelta(0)
                 for index, (slot_start, slot_end) in enumerate(free_slots):
-                    span = slot_end - slot_start
+                    span = slot_end - max(slot_start, candidate.defer_until or slot_start)
+                    if remaining_capacity is not None:
+                        span = min(span, remaining_capacity)
                     if span >= min_chunk and span > best_span:
                         best_span = span
                         best_index = index
                 if best_index is not None:
                     slot_start, slot_end = free_slots[best_index]
+                    slot_start = max(slot_start, candidate.defer_until or slot_start)
                     chunk_duration = min(best_span, duration)
                     task_events.append(
                         EventCreate(
@@ -1213,6 +1192,8 @@ class ScheduleService:
                     )
                     next_slot_start = slot_start + chunk_duration + timedelta(minutes=DEFAULT_BUFFER_MINUTES)
                     free_slots[best_index] = (min(next_slot_start, slot_end), slot_end)
+                    if remaining_capacity is not None:
+                        remaining_capacity -= chunk_duration
                     summary["scheduled_count"] += 1
                     return True
             return False
@@ -1242,7 +1223,7 @@ class ScheduleService:
                     continue
 
                 if try_place(candidate):
-                    focus_scheduled_hours += candidate_hours
+                    focus_scheduled_hours += (task_events[-1].end_time - task_events[-1].start_time).total_seconds() / 3600
                 else:
                     unplaced_candidates.append(candidate)
 
@@ -1253,9 +1234,8 @@ class ScheduleService:
 
             # 分层 3：若仍存在空余时段，再回填主推项目超出配额的候选
             for candidate in deferred_focus_candidates:
-                candidate_hours = max(int(round(candidate.estimated_hours * 60)), 15) / 60.0
                 if try_place(candidate):
-                    focus_scheduled_hours += candidate_hours
+                    focus_scheduled_hours += (task_events[-1].end_time - task_events[-1].start_time).total_seconds() / 3600
                 else:
                     unplaced_candidates.append(candidate)
 
@@ -1464,13 +1444,14 @@ class ScheduleService:
 
     def _get_day_preference(self, preferences_by_day: Dict[int, DayPreferences], target_date: date) -> DayPreferences:
         day_of_week = target_date.isoweekday()
-        return preferences_by_day.get(day_of_week) or DayPreferences(
+        preference = preferences_by_day.get(day_of_week) or DayPreferences(
             day_of_week=day_of_week,
             is_workday=True,
             work_slots=[],
             break_slots=[],
             max_daily_hours=DEFAULT_MAX_DAILY_HOURS,
         )
+        return preference.for_date(target_date)
 
     def _get_effective_day_preference(
         self,
@@ -1498,7 +1479,7 @@ class ScheduleService:
         return False
 
     def _build_work_windows(self, schedule_date: date, day_pref: DayPreferences) -> List[Tuple[datetime, datetime]]:
-        slots = day_pref.work_slots or []
+        slots = [day_pref.flexible_window] if getattr(day_pref, "flexible_window", None) else day_pref.work_slots or []
         if not slots and day_pref.is_workday:
             slots = [
                 {"start_time": DEFAULT_DAY_START, "end_time": DEFAULT_LUNCH_START},
@@ -1513,7 +1494,14 @@ class ScheduleService:
             end_dt = datetime.combine(schedule_date, self._coerce_time(end_value))
             if end_dt > start_dt:
                 windows.append((start_dt, end_dt))
-        return windows
+        # Overlapping work templates must not expose the same free minutes twice.
+        merged: List[Tuple[datetime, datetime]] = []
+        for start, end in sorted(windows):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return merged
 
     def _build_busy_ranges(
         self,
@@ -1524,11 +1512,16 @@ class ScheduleService:
         busy_ranges: List[Tuple[datetime, datetime]] = []
 
         for event in events:
+            if getattr(event, "status", None) == EventStatus.CANCELED:
+                continue
             busy_start = event.start_time - timedelta(minutes=DEFAULT_BUFFER_MINUTES)
             busy_end = event.end_time + timedelta(minutes=DEFAULT_BUFFER_MINUTES)
             busy_ranges.append((busy_start, busy_end))
 
-        for break_slot in day_pref.break_slots or [BreakTimeSlot(start_time=DEFAULT_LUNCH_START, end_time=DEFAULT_LUNCH_END)]:
+        breaks = day_pref.break_slots
+        if not breaks and not getattr(day_pref, "flexible_window", None):
+            breaks = [BreakTimeSlot(start_time=DEFAULT_LUNCH_START, end_time=DEFAULT_LUNCH_END)]
+        for break_slot in breaks:
             start_value = break_slot.start_time if hasattr(break_slot, "start_time") else break_slot["start_time"]
             end_value = break_slot.end_time if hasattr(break_slot, "end_time") else break_slot["end_time"]
             start_dt = datetime.combine(schedule_date, self._coerce_time(start_value))
@@ -1586,6 +1579,10 @@ class ScheduleService:
         urgency_score = 1 / max(days_left, 1) if days_left is not None else 0.05
         return priority_score * 2 + urgency_score * 12 + min(remaining_hours, 8)
 
+    def _remaining_hours(self, source: Any) -> float:
+        minutes = getattr(source, "remaining_minutes", None)
+        return minutes / 60 if isinstance(minutes, int) and minutes > 0 else self._to_float(source.estimated_hours, fallback=1.0)
+
     def _calculate_project_remaining_hours(self, project: Any) -> float:
         remaining = 0.0
         for task in getattr(project, "tasks", []) or []:
@@ -1597,9 +1594,9 @@ class ScheduleService:
                 if self._normalize_status(subtask.status) != TaskStatus.COMPLETED.value
             ]
             if open_subtasks:
-                remaining += sum(self._to_float(subtask.estimated_hours, fallback=1.0) for subtask in open_subtasks)
+                remaining += sum(self._remaining_hours(subtask) for subtask in open_subtasks)
             else:
-                remaining += self._to_float(task.estimated_hours, fallback=1.0)
+                remaining += self._remaining_hours(task)
 
         for phase in getattr(project, "phases", []) or []:
             if getattr(phase, "is_expanded", False):

@@ -1,7 +1,7 @@
 from typing import List, Optional
 from datetime import datetime
 
-from sqlalchemy import update
+from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
@@ -33,13 +33,6 @@ class EventRepository(BaseRepository[EventDB, EventCreate, EventUpdate]):
     def get_created_event(self, user_id: int, request_key: str) -> Optional[EventDB]:
         creation = self.db.get(EventCreationDB, (user_id, request_key))
         return self.get(id=creation.event_id) if creation and creation.event_id else None
-
-    def get_continuation(self, user_id: int, event_id: int) -> Optional[EventDB]:
-        return self.db.query(EventDB).filter(
-            EventDB.user_id == user_id,
-            EventDB.work_log["continued_from"].as_integer() == event_id,
-            EventDB.status != EventStatus.CANCELED,
-        ).first()
 
     def get_open_placements(self, *, user_id: int, source_type: SourceType, source_ids: list[int], since: datetime) -> List[EventDB]:
         return (
@@ -90,6 +83,19 @@ class EventRepository(BaseRepository[EventDB, EventCreate, EventUpdate]):
             List[EventDB]: 事件列表。
         """
         return self.db.query(self.model).filter(self.model.user_id == user_id).all()
+
+    def segment_seconds_before(self, user_id: int, before: datetime) -> dict[tuple, int]:
+        """Return work completed in earlier segments without sending event history to the client."""
+        rows = self.db.query(
+            EventDB.source_type, EventDB.source_id,
+            func.sum(EventDB.work_log["elapsed_seconds"].as_integer()),
+        ).filter(
+            EventDB.user_id == user_id, EventDB.end_time <= before,
+            EventDB.status == EventStatus.COMPLETED,
+            EventDB.source_type.in_([SourceType.TASK, SourceType.SUBTASK]),
+            EventDB.work_log["completion"].as_string() == "segment",
+        ).group_by(EventDB.source_type, EventDB.source_id)
+        return {(kind, source_id): int(seconds or 0) for kind, source_id, seconds in rows}
 
     def get_by_user_and_date_range(
         self, *, user_id: int, start_time: datetime, end_time: datetime

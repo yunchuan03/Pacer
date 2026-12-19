@@ -2,7 +2,7 @@
 
 # Pacer
 
-A personal workspace for planning projects, scheduling tasks, and tracking time spent.
+A personal workspace for planning projects, scheduling tasks, and following task progress.
 
 [简体中文](./README.md) · [Download Android APK](https://github.com/yunchuan03/Pacer/releases/latest) · [Getting started](#getting-started)
 
@@ -10,15 +10,15 @@ A personal workspace for planning projects, scheduling tasks, and tracking time 
 
 | Daily schedule | Project detail |
 | :---: | :---: |
-| ![Daily schedule showing the focus timer, session and task actions, and a session finished early](./docs/images/android-today.png) | ![Project detail showing phases, task progress, and scheduled work](./docs/images/android-project.png) |
+| ![Focus view showing the current task, its actions, and the next appointment](./docs/images/android-focus.png) | ![Project detail showing phases, task progress, and scheduled work](./docs/images/android-project.png) |
 
 The Android screenshots show a sample portfolio redesign project.
 
 ## Features
 
 - **Ideas and projects.** Capture ideas, clarify a goal with AI, and expand project phases into tasks and dependencies as you go.
-- **Scheduling and follow-up sessions.** Plan around working hours, breaks, and existing events. Split long tasks across sessions and schedule the next session in one tap.
-- **Focus and time logs.** End a session or complete the whole task. Each log compares the planned duration with time spent, excluding pauses, and shows how early or late you finished.
+- Compare routes for today by milestone, projected finish, and impact on other deadlines. Follow one route to focus on the next step. The schedule adapts as progress changes and keeps fixed appointments in place. Your route applies to this device for today.
+- Complete or defer the current item in the focus view. If a task needs more work, enter the remaining minutes to replan it. Original estimates and historical work logs are preserved.
 - **Offline and sync.** Manage projects and schedules offline on Android. Configure Supabase to sync across devices.
 
 ## Getting started

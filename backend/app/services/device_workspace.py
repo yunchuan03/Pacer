@@ -17,10 +17,12 @@ from app.models.task_launch import TaskLaunchLink
 
 
 Table = Literal["projects", "phases", "tasks", "subtasks", "events", "habits", "inspirations", "preferences"]
-MODELS = dict(zip(
-    ("projects", "phases", "tasks", "subtasks", "events", "habits", "inspirations", "preferences"),
-    (ProjectDB, ProjectPhaseDB, TaskDB, SubtaskDB, EventDB, HabitDB, InspirationFragmentDB, UserPreferencesV2DB),
-))
+# Source records must exist before their events, including habit occurrences.
+MODELS = {
+    "projects": ProjectDB, "phases": ProjectPhaseDB, "tasks": TaskDB, "subtasks": SubtaskDB,
+    "habits": HabitDB, "events": EventDB, "inspirations": InspirationFragmentDB,
+    "preferences": UserPreferencesV2DB,
+}
 ORDER = {name: index for index, name in enumerate(MODELS)}
 
 
@@ -54,7 +56,11 @@ def _record(table: str, instance) -> dict:
             if instance.launch_link else None
         )
     value = jsonable_encoder(values)
-    encoded = json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
+    # An upgrade alone must not make outstanding edits from older devices stale.
+    version_fields = value
+    if table in ("tasks", "subtasks") and value["remaining_minutes"] is None and value["defer_until"] is None:
+        version_fields = {k: v for k, v in value.items() if k not in ("remaining_minutes", "defer_until")}
+    encoded = json.dumps(version_fields, sort_keys=True, ensure_ascii=False).encode()
     return {"value": value, "version": hashlib.sha256(encoded).hexdigest()}
 
 
@@ -140,6 +146,16 @@ def _apply(db: Session, user_id: int, change: DeviceChange) -> bool:
                    for name, value in values.items())
         return same and ("launch_link" not in raw or canonical.get("launch_link") == raw["launch_link"])
     if change.value is None:
+        # Children are submitted first. Any remaining ones were added elsewhere
+        # or failed their own version check and must survive a parent deletion.
+        child_queries = {
+            "projects": [(TaskDB, TaskDB.project_id), (ProjectPhaseDB, ProjectPhaseDB.project_id)],
+            "phases": [(TaskDB, TaskDB.phase_id)],
+            "tasks": [(SubtaskDB, SubtaskDB.task_id)],
+        }
+        for child, parent_id in child_queries.get(change.table, ()):
+            if db.scalar(select(child.id).where(parent_id == change.id).limit(1)) is not None:
+                return False
         db.delete(instance)
         return True
 

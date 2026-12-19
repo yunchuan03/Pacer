@@ -90,7 +90,7 @@ export async function configureNativeStatusBar() {
 }
 
 /**
- * 触发原生触觉反馈（打卡、任务勾选、速记提交）。
+ * 触发原生触觉反馈（任务勾选、速记提交）。
  * kind: 'light' | 'medium' | 'success' | 'warning'
  */
 export async function triggerHaptic(kind = 'light') {
@@ -214,7 +214,7 @@ export async function scheduleLocalReminder({ id, title, body = '', at }) {
         {
           id: numericId,
           title: String(title).slice(0, 80),
-          body: String(body || '点击进入 PathWise 专注打卡').slice(0, 180),
+          body: String(body || '点击查看当前日程').slice(0, 180),
           schedule: { at: triggerAt },
         },
       ],

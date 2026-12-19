@@ -32,6 +32,78 @@ def _create_in_memory_session_factory():
     return TestingSessionLocal
 
 
+def test_rolling_plan_uses_real_work_and_one_off_capacity(monkeypatch):
+    session_factory = _create_in_memory_session_factory()
+
+    def override_get_db():
+        with session_factory() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    client = TestClient(app)
+    assert client.get('/user-preferences-v2/day/1').json()['is_workday'] is True
+    assert client.get('/user-preferences-v2/day/7').json()['is_workday'] is False
+    day = date.today() + timedelta(days=1)
+    project = client.post("/projects/", json={"user_id": 1, "name": "报告", "end_date": str(day)}).json()
+    task = client.post("/tasks/", json={"project_id": project["id"], "title": "起草", "estimated_hours": 1}).json()
+    blocked = client.post("/tasks/", json={"project_id": project["id"], "title": "复核", "estimated_hours": 1}).json()
+    client.post("/task-dependencies/", params={"task_id": blocked["id"], "dependency_id": task["id"]})
+    with session_factory() as db:
+        db.add(EventDB(
+            user_id=1, source_type="task", source_id=task["id"], title="上次处理", status="completed",
+            start_time=datetime.combine(date.today(), datetime.min.time()),
+            end_time=datetime.combine(day, datetime.min.time()),
+            work_log={"completion": "segment", "elapsed_seconds": 900, "planned_seconds": 3600},
+        ))
+        db.commit()
+
+    url = f"/schedules/capacity/{day}"
+    assert client.put(url, json={"budget": {"start_time": "20:00", "end_time": "18:00", "max_daily_hours": 2}}).status_code == 422
+    budget = {"start_time": "19:00", "end_time": "21:00", "max_daily_hours": 1}
+    saved = client.put(url, json={"budget": budget})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["date_overrides"][str(day)]["max_daily_hours"] == 1
+    data = client.get("/schedules/planning", params={"from_date": str(day)}).json()
+    assert len(data["daily_preferences"]) == 7 and data["events"] == []
+    items = {item["title"]: item for item in data["tasks"]}
+    assert items["起草"]["previous_seconds"] == 900 and items["起草"]["end_date"] == str(day)
+    assert items["复核"]["blocking_tasks"] == ["起草"]
+    block = {
+        "source_type": "task", "source_id": task["id"],
+        "start_time": f"{day}T19:00:00", "end_time": f"{day}T19:45:00",
+    }
+    plan = {"schedule_date": str(day), "not_before": f"{day}T00:00", "blocks": [block]}
+    def commit(*blocks):
+        return client.post("/schedules/placements", json={**plan, "blocks": list(blocks)})
+
+    assert commit({**block, "end_time": f"{day}T20:30"}).status_code == 409
+    assert commit({**block, "source_id": blocked["id"]}).status_code == 409
+    assert commit(block, block).status_code == 409
+    assert client.get(f"/schedules/daily/{day}").json() == []
+    fixed = commit(block)
+    assert fixed.status_code == 200, fixed.text
+    [event] = fixed.json()["events"]
+    assert event["start_time"] == f"{day}T19:00:00"
+    assert event["source_id"] == task["id"] and not event["is_flexible"]
+    assert commit(block).status_code == 409
+    following_week = day + timedelta(days=7)
+    with session_factory() as db:
+        service = ScheduleService(db)
+        weekly = service._build_preferences_map(1)
+        assert service._get_day_preference(weekly, following_week).flexible_window is None
+        assert service._get_day_preference(weekly, day).max_daily_hours == 1
+    assert client.put(url, json={"budget": None}).json()["date_overrides"] == {}
+    assert client.get("/schedules/planning", params={"from_date": str(day)}).json()["events"][0]["id"] == event["id"]
+    week = client.get("/user-preferences-v2/").json()["daily_preferences"]
+    week[0].update(flexible_window={"start_time": "08:30", "end_time": "16:00"}, max_daily_hours=3)
+    assert client.put("/user-preferences-v2/", json={"daily_preferences": week}).status_code == 200
+    assert client.get("/user-preferences-v2/day/1").json()["flexible_window"]["start_time"] == "08:30:00"
+    endpoint = f"/schedules/events/{event['id']}"
+    assert client.put(endpoint, json={"status": "in_progress"}).status_code == 200
+    assert client.delete(endpoint, params={"only_unstarted": True}).status_code == 409
+    assert client.get(endpoint).json()["status"] == "in_progress"
+
+
 def test_task_placement_preserves_wall_time_and_respects_existing_booking(monkeypatch):
     session_factory = _create_in_memory_session_factory()
 
@@ -79,7 +151,7 @@ def test_task_placement_preserves_wall_time_and_respects_existing_booking(monkey
     assert client.get(f"/schedules/daily/{tomorrow}").json() == []
 
 
-def test_timer_targets_a_legacy_duplicate_and_completion_updates_parent_project(monkeypatch):
+def test_direct_completion_targets_a_legacy_duplicate_and_completion_updates_parent_project(monkeypatch):
     session_factory = _create_in_memory_session_factory()
 
     def override_get_db():
@@ -102,16 +174,13 @@ def test_timer_targets_a_legacy_duplicate_and_completion_updates_parent_project(
         db.commit()
         current, future = [event.id for event in events]
 
-    timer_url = f"/schedules/tasks/{child['id']}/timers"
-    params = {"source_type": "subtask", "event_id": current}
-    started = client.post(timer_url, params={**params, "action": "start"})
-    assert started.status_code == 200, started.text
-    assert started.json()["event_id"] == current
-    assert datetime.fromisoformat(started.json()["actual_start_time"].replace("Z", "+00:00")).tzinfo
+    progress = {"source_type": "subtask", "source_id": child["id"], "event_id": current, "action": "complete"}
+    assert client.post("/schedules/progress", json={**progress, "source_type": "task"}).status_code == 409
     assert client.get(f"/schedules/events/{future}").json()["status"] == "pending"
-
-    stopped = client.post(timer_url, params={**params, "action": "stop"})
-    assert stopped.status_code == 200, stopped.text
+    result = client.post("/schedules/progress", json=progress)
+    assert result.status_code == 200, result.text
+    assert result.json()["event_id"] == current
+    assert client.get(f"/schedules/events/{current}").json()["actual_start_time"] is None
     assert client.get(f"/tasks/{parent['id']}").json()["status"] == "completed"
     assert client.get(f"/projects/{project_id}").json()["completed_tasks"] == 1
     following = client.get(f"/schedules/events/{future}").json()
@@ -162,7 +231,7 @@ def test_project_list_and_detail_report_the_same_progress(monkeypatch):
     assert client.get("/projects/", params={"status": "archived"}).json()["total_count"] == 0
 
 
-def test_work_segments_record_overrun_and_early_finish_and_continue_once(monkeypatch):
+def test_explicit_remaining_and_deferral_survive_reload_then_complete_suggestion(monkeypatch):
     sessions = _create_in_memory_session_factory()
 
     def override_get_db():
@@ -171,18 +240,9 @@ def test_work_segments_record_overrun_and_early_finish_and_continue_once(monkeyp
 
     monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
     day = date.today() + timedelta(days=7 - date.today().weekday())
-    moment = datetime.fromisoformat(f"{day}T09:00:00")
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return moment.astimezone(tz) if tz else moment
-
-    monkeypatch.setattr('app.services.schedule_service.datetime', Clock)
-    monkeypatch.setattr('app.services.task_service.datetime', Clock)
     client = TestClient(app)
     project = client.post('/projects/', json={'user_id': 1, 'name': '资料'}).json()
-    task = client.post('/tasks/', json={'project_id': project['id'], 'title': '整理资料'}).json()
+    task = client.post('/tasks/', json={'project_id': project['id'], 'title': '整理资料', 'estimated_hours': 2}).json()
 
     def place(title, start, end, **source):
         response = client.post('/schedules/events', json={
@@ -196,49 +256,40 @@ def test_work_segments_record_overrun_and_early_finish_and_continue_once(monkeyp
     meeting_endpoint = f"/schedules/events/{meeting['id']}"
     original_meeting = client.get(meeting_endpoint).json()
 
-    def act(action, event, at):
-        nonlocal moment
-        moment = datetime.fromisoformat(f'{day}T{at}:00')
-        response = client.post(f"/schedules/tasks/{event['source_id']}/timers", params={
-            'action': action, 'source_type': 'task', 'event_id': event['id'],
-        })
-        assert response.status_code == 200, response.text
-        return response.json()['work_log']
+    with sessions() as db:
+        old = db.get(EventDB, first['id'])
+        old.status = 'in_progress'
+        old.work_log = {'planned_seconds': 3000, 'elapsed_seconds': 900, 'resumed_at': '2020-01-01T00:00:00Z'}
+        db.commit()
 
-    act('start', first, '09:00')
-    assert client.put(f"/schedules/events/{first['id']}", json={'end_time': f'{day}T10:00:00'}).status_code == 200
-    act('pause', first, '09:20')
-    act('start', first, '09:40')
-    ended = act('finish_segment', first, '10:30')
-    assert (ended['completion'], ended['planned_seconds'], ended['elapsed_seconds']) == ('segment', 3000, 4200)
-    assert act('finish_segment', first, '10:31') == ended
-    assert client.get(f"/tasks/{task['id']}").json()['status'] == 'in_progress'
+    source = {'source_type': 'task', 'source_id': task['id']}
+    progress = {**source, 'action': 'remaining', 'event_id': first['id'], 'remaining_minutes': 35}
+    assert client.post('/schedules/progress', json={**progress, 'remaining_minutes': 0}).status_code == 422
+    response = client.post('/schedules/progress', json=progress)
+    assert response.status_code == 200, response.text
+    assert client.post('/schedules/progress', json=progress).status_code == 409
+    record = client.get(f"/schedules/events/{first['id']}").json()['work_log']
+    assert (record['elapsed_seconds'], record['resumed_at'], record['completion']) == (900, None, 'segment')
+    updated = client.get(f"/tasks/{task['id']}").json()
+    assert (updated['status'], updated['estimated_hours'], updated['remaining_minutes']) == ('in_progress', 2, 35)
     assert client.get('/schedules/tasks/unscheduled').json()[0]['id'] == task['id']
 
-    endpoint = f"/schedules/events/{first['id']}/continue"
-    placement = client.post(endpoint, json={'not_before': f'{day}T10:30:00'})
-    assert placement.status_code == 200, placement.text
-    second = placement.json()
-    assert (second['start_time'], second['end_time']) == (f'{day}T11:45:00', f'{day}T12:00:00')
-    assert client.post(endpoint, json={'not_before': f'{day}T10:31:00'}).json()['id'] == second['id']
+    suggestion = {**source, 'start_time': f'{day}T10:00:00', 'end_time': f'{day}T10:35:00'}
+    until = f'{day}T11:30:00'
+    assert client.post('/schedules/progress', json={**suggestion, 'action': 'defer', 'defer_until': until}).status_code == 200
+    snapshot = client.get('/schedules/planning', params={'from_date': day.isoformat()}).json()
+    assert snapshot['tasks'][0]['remaining_minutes'] == 35
+    assert snapshot['tasks'][0]['defer_until'] == until
+    assert client.post('/schedules/progress', json={**suggestion, 'action': 'complete'}).status_code == 409
+    complete = {**source, 'action': 'complete', 'start_time': until, 'end_time': f'{day}T12:05:00'}
+    result = client.post('/schedules/progress', json=complete)
+    assert result.status_code == 200, result.text
+    assert client.post('/schedules/progress', json=complete).status_code == 409
+    event = client.get(f"/schedules/events/{result.json()['event_id']}").json()
+    assert (event['status'], event['actual_start_time'], event['actual_end_time'], event['work_log']) == ('completed', None, None, None)
     assert client.get(meeting_endpoint).json() == original_meeting
-    assert client.get(f"/projects/{project['id']}/tasks").json()['tasks'][0]['next_schedule']['id'] == second['id']
-
-    act('start', second, '11:45')
-    act('pause', second, '11:55')
-    finished = act('stop', second, '11:59')
-    assert (finished['completion'], finished['planned_seconds'], finished['elapsed_seconds']) == ('task', 900, 600)
     assert client.get(f"/tasks/{task['id']}").json()['status'] == 'completed'
-    assert client.get(f"/schedules/events/{first['id']}").json()['work_log'] == ended
-
-    other_task = client.post('/tasks/', json={'project_id': project['id'], 'title': '校对'}).json()
-    other = place('校对', '14:00', '14:30', source_type='task', source_id=other_task['id'])
-    act('start', other, '14:00')
-    act('pause', other, '14:15')
-    moment = datetime.fromisoformat(f'{day}T14:25:00')
-    assert client.patch(f"/tasks/{other_task['id']}/status", json={'status': 'completed'}).status_code == 200
-    record = client.get(f"/schedules/events/{other['id']}").json()['work_log']
-    assert (record['completion'], record['planned_seconds'], record['elapsed_seconds']) == ('task', 1800, 900)
+    assert client.get(f"/schedules/events/{first['id']}").json()['work_log'] == record
 
 
 def test_two_devices_resume_and_submit_the_same_project_once(monkeypatch):
@@ -299,11 +350,10 @@ def test_two_devices_resume_and_submit_the_same_project_once(monkeypatch):
     assert len(desktop.get("/schedules/users/1/events").json()) == 1
 
     revision_before = desktop.get("/sync/summary").json()["revision"]
-    for action in ("start", "stop"):
-        result = phone.post(f"/schedules/tasks/{task['id']}/timers", params={
-            "action": action, "source_type": "task", "event_id": placed.json()["id"],
-        })
-        assert result.status_code == 200, result.text
+    result = phone.post("/schedules/progress", json={
+        "action": "complete", "source_type": "task", "source_id": task["id"], "event_id": placed.json()["id"],
+    })
+    assert result.status_code == 200, result.text
     assert desktop.get("/sync/summary").json()["revision"] != revision_before
     assert desktop.get(f"/projects/{project_id}/tasks").json()["tasks"][0]["status"] == "completed"
 
@@ -405,6 +455,13 @@ def test_project_phases_create_expand_and_schedule_remaining_hours(monkeypatch):
         assert tasks_payload["tasks"][0]["phase_id"] == project_payload["phases"][0]["id"]
         assert tasks_payload["tasks"][0]["phase_title"] == "阶段一：准备"
         assert tasks_payload["tasks"][0]["phase_order"] == 1
+
+        planning = client.get("/schedules/planning", params={"from_date": date.today().isoformat()}).json()
+        [step] = [item for item in planning["tasks"] if item["project_id"] == project_id]
+        assert step["phase_title"] == "阶段一：准备"
+        assert step["phase_deliverable"] == "完成环境搭建"
+        assert step["phase_id"] == project_payload["phases"][0]["id"]
+        assert step["phase_order"] == 1 and step["project_has_outline"] is True
 
         # 验证时间线工时估算包含未展开阶段（3.0 + 15.0 = 18.0）
         db = TestingSessionLocal()
@@ -690,15 +747,9 @@ def test_overdue_task_reappears_in_unscheduled_and_events_carry_project_meta(mon
 
     # 在今日日程完成该阶段最后一条任务，返回 phase_completed 提示
     event_id = task_events[0]["id"]
-    start_res = client.post(
-        f"/schedules/tasks/{task_id}/timers",
-        params={"action": "start", "source_type": "task", "event_id": event_id},
-    )
-    assert start_res.status_code == 200
-    stop_res = client.post(
-        f"/schedules/tasks/{task_id}/timers",
-        params={"action": "stop", "source_type": "task", "event_id": event_id},
-    )
+    stop_res = client.post("/schedules/progress", json={
+        "action": "complete", "source_type": "task", "source_id": task_id, "event_id": event_id,
+    })
     assert stop_res.status_code == 200
     stop_payload = stop_res.json()
     assert stop_payload["phase_completed"] is True

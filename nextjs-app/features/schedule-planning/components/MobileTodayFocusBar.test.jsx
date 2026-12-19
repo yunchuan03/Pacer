@@ -16,7 +16,7 @@ describe('MobileTodayFocusBar', () => {
     expect(container.firstChild).toBeNull();
   });
 
-  it('displays live focus state for an in-progress event and triggers completion toggle', () => {
+  it('displays current plan for an in-progress event and triggers completion toggle', () => {
     const onStatusToggle = vi.fn();
     const activeEvent = {
       id: 11,
@@ -38,10 +38,10 @@ describe('MobileTodayFocusBar', () => {
       />
     );
 
-    expect(screen.getByText('正在专注计时')).toBeInTheDocument();
+    expect(screen.getByText('现在')).toBeInTheDocument();
     expect(screen.getByText('完成 API 联调')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '完成打卡' }));
-    expect(onStatusToggle).toHaveBeenCalledWith(activeEvent);
+    fireEvent.click(screen.getByRole('button', { name: '完成' }));
+    expect(onStatusToggle).toHaveBeenCalledWith(activeEvent, expect.objectContaining({ action: 'complete' }));
   });
 
   it('highlights next pending event and supports quick custom todo capture', async () => {
@@ -66,8 +66,8 @@ describe('MobileTodayFocusBar', () => {
       />
     );
 
-    fireEvent.click(screen.getByRole('button', { name: '开始计时' }));
-    expect(onStatusToggle).toHaveBeenCalledWith(pendingEvent);
+    fireEvent.click(screen.getByRole('button', { name: '稍后处理' }));
+    expect(onStatusToggle).toHaveBeenCalledWith(pendingEvent, expect.objectContaining({ action: 'defer' }));
 
     fireEvent.change(screen.getByLabelText('速记今日待办'), {
       target: { value: '取快递并买咖啡豆' },

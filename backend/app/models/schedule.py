@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from typing import List, Literal, Optional
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_serializer, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_serializer, field_validator, model_validator
 
 from .common import EventStatus, SourceType
 from .task_launch import TaskLaunchLink
@@ -31,6 +31,46 @@ class EventBase(BaseModel):
 
 class EventCreate(EventBase):
     user_id: int = Field(..., description="所属用户ID")
+
+
+class PlannedBlock(BaseModel):
+    source_type: Literal["task", "subtask"]
+    source_id: int
+    start_time: datetime
+    end_time: datetime
+
+
+class TaskProgress(BaseModel):
+    source_type: Literal["task", "subtask"]
+    source_id: int = Field(gt=0)
+    event_id: Optional[int] = Field(None, gt=0)
+    action: Literal["complete", "defer", "remaining"]
+    remaining_minutes: Optional[int] = Field(None, ge=1, le=600000)
+    defer_until: Optional[datetime] = None
+    start_time: Optional[datetime] = None
+    end_time: Optional[datetime] = None
+
+    @field_validator("start_time", "end_time", "defer_until")
+    @classmethod
+    def calendar_time(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return value.replace(tzinfo=None) if value else None
+
+    @model_validator(mode="after")
+    def check_action(self):
+        if (self.action == "remaining") != (self.remaining_minutes is not None):
+            raise ValueError("请提供剩余分钟数")
+        if self.action == "defer" and not self.defer_until:
+            raise ValueError("需要指定推迟到的时间")
+        if not self.event_id and (not self.start_time or not self.end_time or self.end_time <= self.start_time):
+            raise ValueError("需要有效的建议时段")
+        return self
+
+
+class DayPlan(BaseModel):
+    schedule_date: date
+    not_before: datetime
+    blocks: List[PlannedBlock] = Field(max_length=96)
+    include_habits: bool = False
 
 
 class EventUpdate(BaseModel):
@@ -62,15 +102,6 @@ class EventWorkLog(BaseModel):
     elapsed_seconds: int = Field(0, ge=0)
     resumed_at: Optional[AwareDatetime] = None
     completion: Optional[Literal["segment", "task"]] = None
-
-    def close_interval(self, at: datetime) -> None:
-        if self.resumed_at is not None:
-            self.elapsed_seconds += max(0, int((at.astimezone(timezone.utc) - self.resumed_at).total_seconds()))
-        self.resumed_at = None
-
-
-class EventContinuation(BaseModel):
-    not_before: datetime
 
 
 class Event(EventBase):
@@ -118,6 +149,7 @@ class AIScheduleResponse(ScheduleResponse):
 
 
 class ScheduleCandidate(BaseModel):
+    defer_until: Optional[datetime] = None
     source_type: str
     source_id: int
     title: str

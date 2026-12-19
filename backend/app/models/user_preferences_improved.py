@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_serializer, field_validator
 from typing import Optional, List
-from datetime import time, datetime, timedelta
+from datetime import date, time, datetime, timedelta
 
 class WorkTimeSlot(BaseModel):
     """工作时间段模型"""
@@ -23,6 +23,15 @@ class BreakTimeSlot(BaseModel):
     break_type: str = Field(default="break", description="休息类型：break, lunch, exercise等")
     is_flexible: bool = Field(default=True, description="是否可以灵活调整")
 
+class DayBudget(WorkTimeSlot):
+    """A single calendar date can have a different budget from the weekly template."""
+    max_daily_hours: float = Field(..., ge=0, le=24)
+
+
+class BudgetChange(BaseModel):
+    budget: Optional[DayBudget]
+
+
 class DayPreferences(BaseModel):
     """单日偏好设置"""
     day_of_week: int = Field(..., ge=1, le=7, description="星期几，1=周一，7=周日")
@@ -30,7 +39,23 @@ class DayPreferences(BaseModel):
     work_slots: List[WorkTimeSlot] = Field(default=[], description="工作时间段列表")
     break_slots: List[BreakTimeSlot] = Field(default=[], description="休息时间段列表")
     max_daily_hours: Optional[float] = Field(None, ge=0, le=24, description="每日最大工作小时数")
+    flexible_window: Optional[WorkTimeSlot] = None
+    date_overrides: dict[date, DayBudget] = Field(default_factory=dict)
     notes: Optional[str] = Field(None, description="备注")
+
+    def for_date(self, day: date) -> "DayPreferences":
+        budget = self.date_overrides.get(day)
+        if budget is None:
+            return self
+        return self.model_copy(update={
+            "is_workday": budget.max_daily_hours > 0,
+            "max_daily_hours": budget.max_daily_hours,
+            "flexible_window": WorkTimeSlot(start_time=budget.start_time, end_time=budget.end_time),
+        })
+
+    @property
+    def windows(self) -> List[WorkTimeSlot]:
+        return [self.flexible_window] if self.flexible_window else self.work_slots
 
 class UserPreferencesV2(BaseModel):
     """用户偏好设置主模型 - 改进版本"""
@@ -93,8 +118,20 @@ class UserPreferencesV2(BaseModel):
     def get_work_hours_for_day(self, day_of_week: int) -> float:
         """计算指定日期的总工作小时数"""
         day_pref = self.get_day_preferences(day_of_week)
-        if not day_pref or not day_pref.work_slots:
+        if not day_pref or not day_pref.is_workday or not day_pref.windows:
             return 0.0
+
+        if day_pref.flexible_window:
+            window = day_pref.flexible_window
+            start = datetime.combine(date.today(), window.start_time)
+            end = datetime.combine(date.today(), window.end_time)
+            hours = 0.0
+            for pause in sorted(day_pref.break_slots, key=lambda slot: slot.start_time):
+                until = min(end, datetime.combine(date.today(), pause.start_time))
+                hours += max(0, (until - start).total_seconds() / 3600)
+                start = max(start, datetime.combine(date.today(), pause.end_time))
+            hours += max(0, (end - start).total_seconds() / 3600)
+            return round(min(hours, day_pref.max_daily_hours if day_pref.max_daily_hours is not None else 24), 2)
         
         total_hours = 0.0
         for slot in day_pref.work_slots:
@@ -115,8 +152,8 @@ class UserPreferencesV2(BaseModel):
         
         # 检查是否在工作时间段内
         in_work_slot = False
-        for slot in day_pref.work_slots:
-            if slot.start_time <= check_time <= slot.end_time:
+        for slot in day_pref.windows:
+            if slot.start_time <= check_time < slot.end_time:
                 in_work_slot = True
                 break
         
@@ -125,7 +162,7 @@ class UserPreferencesV2(BaseModel):
         
         # 检查是否在休息时间内
         for break_slot in day_pref.break_slots:
-            if break_slot.start_time <= check_time <= break_slot.end_time:
+            if break_slot.start_time <= check_time < break_slot.end_time:
                 return False
         
         return True

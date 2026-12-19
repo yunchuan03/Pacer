@@ -9,8 +9,17 @@ export const captureInspirationFragment = (content) =>
     body: JSON.stringify({ content }),
   });
 
-export const organizeInspirationFragment = (id, changes) =>
-  apiRequest(`/inspirations/${id}`, { method: 'PATCH', body: JSON.stringify(changes) });
+export const updateInspirationFragment = (id, changes, updatedAt) =>
+  apiRequest(`/inspirations/${id}`, {
+    method: 'PATCH',
+    params: { expected_updated_at: updatedAt },
+    body: JSON.stringify(changes),
+  });
+
+export const organizeInspirationFragment = updateInspirationFragment;
+
+export const deleteInspirationFragment = (id, updatedAt) =>
+  apiRequest(`/inspirations/${id}`, { method: 'DELETE', params: { expected_updated_at: updatedAt } });
 
 export const organizeInboxFragments = (limit = 5) =>
   apiRequest('/inspirations/organize-inbox', {

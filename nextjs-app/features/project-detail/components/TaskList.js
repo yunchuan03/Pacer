@@ -447,7 +447,7 @@ export default function TaskList({
                     </div>
                     <div className="flex shrink-0 items-center gap-2 font-mono text-xs tabular-nums text-ink-muted">
                       {subtask.order ? <span>#{subtask.order}</span> : null}
-                      {subtask.estimated_hours ? <span>{subtask.estimated_hours}h</span> : null}
+                      {subtask.remaining_minutes ? <span>还需 {subtask.remaining_minutes} 分钟</span> : subtask.estimated_hours ? <span>{subtask.estimated_hours}h</span> : null}
                       <StatusBadge className={getStatusStyle(subtask.status)}>
                         {getStatusText(subtask.status)}
                       </StatusBadge>
@@ -700,7 +700,7 @@ export default function TaskList({
                 <p className="mt-1.5 break-words text-xs leading-5 text-ink-body">{task.description}</p>
               ) : null}
               <p className="mt-2 font-sans text-xs tabular-nums text-ink-muted">
-                {task.estimated_hours ? `${task.estimated_hours} 小时` : '未估时'}
+                {task.remaining_minutes ? `还需 ${task.remaining_minutes} 分钟` : task.estimated_hours ? `${task.estimated_hours} 小时` : '未估时'}
               </p>
             </div>
           ))}

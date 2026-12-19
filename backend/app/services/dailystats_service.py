@@ -50,7 +50,7 @@ class DailyStatsService:
         estimated_hours_sum = sum(
             max((event.end_time - event.start_time).total_seconds() / 3600, 0)
             for event in active_events_today
-            if event.start_time and event.end_time
+            if event.start_time and event.end_time and event.status != EventStatus.CANCELED
         )
 
         completed_events_today = [
@@ -61,22 +61,16 @@ class DailyStatsService:
             and event.start_time
             and event.start_time.date() == today
         ]
-        completed_events_count = len(completed_events_today)
-        actual_hours_sum = sum(
-            work_log["elapsed_seconds"] / 3600
-            if isinstance(work_log, dict) and work_log.get("completion") else max(
-                (
-                    (event.actual_end_time or event.end_time)
-                    - (event.actual_start_time or event.start_time)
-                ).total_seconds()
-                / 3600,
-                0,
-            )
-            for event in completed_events_today
-            for work_log in [getattr(event, "work_log", None)]
-            if (event.actual_start_time or event.start_time)
-            and (event.actual_end_time or event.end_time)
-        )
+        completed_events_count = 0
+        actual_hours_sum = 0.0
+        for event in completed_events_today:
+            log = getattr(event, "work_log", None) or {}
+            if log.get("completion") != "segment":
+                completed_events_count += 1
+            if log.get("elapsed_seconds") is not None:
+                actual_hours_sum += max(log["elapsed_seconds"], 0) / 3600
+            elif event.actual_start_time and event.actual_end_time:
+                actual_hours_sum += max((event.actual_end_time - event.actual_start_time).total_seconds(), 0) / 3600
 
         # 3. 计算过载指数
         day_of_week = today.isoweekday()

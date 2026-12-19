@@ -11,7 +11,6 @@ vi.mock('@/services/scheduleApi', () => ({
   generateDailySchedule: vi.fn(),
   getDailySchedule: vi.fn(),
   getDayPreference: vi.fn(),
-  manageTaskTimer: vi.fn(),
   updateScheduleEvent: vi.fn(),
   updateScheduleSubtaskStatus: vi.fn(),
   updateScheduleTaskStatus: vi.fn(),

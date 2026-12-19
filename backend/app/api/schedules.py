@@ -1,13 +1,14 @@
 from datetime import date, datetime
-from typing import Any, List, Optional
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user_id
 from app.db.session import get_db
-from app.models.schedule import DailyScheduleResponse, Event, EventContinuation, EventCreate, EventUpdate, serialize_actual_time
+from app.models.schedule import DailyScheduleResponse, DayPlan, Event, EventCreate, EventUpdate, TaskProgress
 from app.models.task import Task, TaskDecompositionResponse, TaskWithSubtasks
+from app.models.user_preferences_improved import BudgetChange, DayPreferences
 from app.services.schedule_service import ScheduleService
 
 router = APIRouter()
@@ -25,10 +26,43 @@ def get_unscheduled_tasks(
     return schedule_service.get_unscheduled_tasks_with_subtasks(user_id=user_id)
 
 
+@router.get("/planning")
+def get_planning_inputs(
+    from_date: date,
+    schedule_service: ScheduleService = Depends(get_schedule_service),
+    user_id: int = Depends(get_current_user_id),
+):
+    return schedule_service.planning_inputs(user_id, from_date)
+
+
+@router.put("/capacity/{schedule_date}", response_model=DayPreferences)
+def set_date_budget(
+    schedule_date: date,
+    change: BudgetChange,
+    schedule_service: ScheduleService = Depends(get_schedule_service),
+    user_id: int = Depends(get_current_user_id),
+):
+    schedule_service.event_repo.lock_calendar(user_id)
+    return schedule_service.user_preferences_service.set_date_budget(user_id, schedule_date, change.budget)
+
+
+@router.post("/placements", response_model=DailyScheduleResponse)
+def fix_planned_blocks(
+    plan: DayPlan,
+    schedule_service: ScheduleService = Depends(get_schedule_service),
+    user_id: int = Depends(get_current_user_id),
+):
+    try:
+        return schedule_service.fix_planned_blocks(user_id, plan)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error))
+
+
 @router.post("/daily", response_model=DailyScheduleResponse)
 def create_daily_schedule(
     schedule_date: date,
     force_workday: bool = Query(False),
+    not_before: datetime | None = Query(None, description="按用户本地日历时间，只安排此刻以后的事项"),
     schedule_service: ScheduleService = Depends(get_schedule_service),
     user_id: int = Depends(get_current_user_id),
 ):
@@ -36,6 +70,7 @@ def create_daily_schedule(
         user_id=user_id,
         schedule_date=schedule_date,
         force_workday=force_workday,
+        not_before=not_before,
     )
 
 
@@ -71,31 +106,16 @@ def decompose_task_for_schedule(
     return result
 
 
-@router.post("/tasks/{id}/timers")
-def control_task_timer(
-    id: int,
-    action: str = Query(..., pattern="^(start|pause|stop|finish_segment)$"),
-    source_type: str | None = Query(None, pattern="^(task|subtask|habit)$"),
-    event_id: int | None = Query(None),
+@router.post("/progress")
+def update_task_progress(
+    progress: TaskProgress,
     schedule_service: ScheduleService = Depends(get_schedule_service),
     user_id: int = Depends(get_current_user_id),
 ):
-    kwargs: dict[str, Any] = {
-        "task_id": id,
-        "user_id": user_id,
-        "action": action,
-        "source_type": source_type,
-    }
-    if event_id is not None:
-        kwargs["event_id"] = event_id
     try:
-        result = schedule_service.manage_task_timer(**kwargs)
-        for field in ("actual_start_time", "actual_end_time"):
-            if isinstance(result.get(field), datetime):
-                result[field] = serialize_actual_time(result[field])
-        return result
+        return schedule_service.update_task_progress(user_id, progress)
     except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error))
+        raise HTTPException(status_code=409, detail=str(error))
 
 
 @router.post("/events", response_model=Event)
@@ -124,19 +144,6 @@ def get_schedule_event_endpoint(
     if db_event is None:
         raise HTTPException(status_code=404, detail="Event not found")
     return db_event
-
-
-@router.post("/events/{event_id}/continue", response_model=Event)
-def continue_schedule_event(
-    event_id: int,
-    request: EventContinuation,
-    schedule_service: ScheduleService = Depends(get_schedule_service),
-    user_id: int = Depends(get_current_user_id),
-):
-    try:
-        return schedule_service.continue_task_event(event_id, user_id, request.not_before)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error))
 
 
 @router.get("/users/{user_id}/events", response_model=List[Event])
@@ -179,10 +186,14 @@ def update_schedule_event_endpoint(
 @router.delete("/events/{event_id}", response_model=Event)
 def delete_schedule_event_endpoint(
     event_id: int,
+    only_unstarted: bool = False,
     schedule_service: ScheduleService = Depends(get_schedule_service),
     user_id: int = Depends(get_current_user_id),
 ):
-    db_event = schedule_service.delete_schedule_event(event_id=event_id, user_id=user_id)
+    try:
+        db_event = schedule_service.delete_schedule_event(event_id=event_id, user_id=user_id, only_unstarted=only_unstarted)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error))
     if db_event is None:
         raise HTTPException(status_code=404, detail="Event not found")
     return db_event

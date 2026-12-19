@@ -48,6 +48,59 @@ def test_bootstrap_creates_default_user_and_seeds_ai_config_idempotently(monkeyp
     db.close()
 
 
+def test_upgrading_existing_sqlite_preserves_estimates_and_historical_work(monkeypatch):
+    from app.db import bootstrap
+
+    workspace = create_engine("sqlite://")
+    sessions = sessionmaker(bind=workspace)
+    monkeypatch.setattr(bootstrap, "engine", workspace)
+    monkeypatch.setattr(bootstrap, "local_ai_engine", None)
+    monkeypatch.setattr(bootstrap, "SessionLocal", sessions)
+    bootstrap.initialize_database()
+    with workspace.begin() as connection:
+        for table in ("tasks", "subtasks"):
+            connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN remaining_minutes")
+            connection.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN defer_until")
+        connection.exec_driver_sql(
+            "INSERT INTO tasks (id, project_id, title, status, estimated_hours, created_at, updated_at) "
+            "VALUES (1,1,'draft','pending',2.5,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"
+        )
+        connection.exec_driver_sql(
+            """INSERT INTO events (user_id, title, start_time, end_time, source_type, status, work_log, created_at, updated_at)
+               VALUES (1,'draft','2026-12-01 09:00','2026-12-01 10:00','task','completed','{"elapsed_seconds":120}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)"""
+        )
+    bootstrap.initialize_database()
+    bootstrap.initialize_database()
+    with workspace.connect() as connection:
+        assert connection.execute(text("SELECT estimated_hours, remaining_minutes, defer_until FROM tasks")).one() == (2.5, None, None)
+        assert connection.execute(text("SELECT remaining_minutes, defer_until FROM subtasks")).all() == []
+        assert connection.execute(text("SELECT work_log FROM events")).scalar() == '{"elapsed_seconds":120}'
+
+
+def test_separate_ai_store_keeps_credentials_out_of_workspace(monkeypatch):
+    from app.db import bootstrap
+    from app.services.workspace_sync_service import WorkspaceSyncService
+
+    workspace = create_engine("sqlite://")
+    models = create_engine("sqlite://")
+    sessions = sessionmaker(bind=workspace, binds={AIConfigDB: models})
+    monkeypatch.setattr(bootstrap, "engine", workspace)
+    monkeypatch.setattr(bootstrap, "local_ai_engine", models)
+    monkeypatch.setattr(bootstrap, "SessionLocal", sessions)
+    monkeypatch.setattr(bootstrap.settings, "openai_api_key", "offline-only")
+    bootstrap.initialize_database()
+    with sessions() as db:
+        assert resolve_llm_config(db).api_key == "offline-only"
+        assert db.execute(text("select count(*) from ai_configs")).scalar() == 0
+        assert WorkspaceSyncService(db).get_sync_summary(1).revision
+        db.query(AIConfigDB).update({"api_key": "changed-locally"})
+        db.commit()
+    bootstrap.initialize_database()
+    with sessions() as db:
+        assert resolve_llm_config(db).api_key == "changed-locally"
+        assert db.execute(text("select count(*) from ai_configs")).scalar() == 0
+
+
 def test_resolve_llm_config_priority_and_mock_safety(monkeypatch):
     monkeypatch.setattr("app.services.llm_config_resolver.settings.openai_api_key", "sk-env")
     monkeypatch.setattr("app.services.llm_config_resolver.settings.openai_api_base_url", "https://env.example/v1")

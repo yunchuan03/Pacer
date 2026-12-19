@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, Header, HTTPException
 from sqlalchemy.orm import Session
 
@@ -5,18 +7,20 @@ from app.api.deps import get_current_user_id
 from app.db.session import get_db
 from app.models.inspiration import (
     FragmentCreate,
-    FragmentOrganization,
     FragmentPage,
     FragmentQuery,
+    FragmentUpdate,
     InspirationFragment,
     OrganizeInboxRequest,
     OrganizeInboxResponse,
 )
 from app.services.inspiration_service import (
+    FragmentChangedError,
     create_inspiration_fragment,
+    delete_fragment,
     list_fragments,
-    organize_fragment,
     organize_inbox_fragments,
+    update_fragment,
 )
 
 
@@ -55,11 +59,28 @@ def organize_inbox(
 
 
 @router.patch("/{fragment_id}", response_model=InspirationFragment)
-def update_organization(
-    fragment_id: int, request: FragmentOrganization, user_id: int = Depends(get_current_user_id),
+def edit_fragment(
+    fragment_id: int, request: FragmentUpdate, expected_updated_at: datetime | None = None,
+    user_id: int = Depends(get_current_user_id),
     db: Session = Depends(get_db),
 ):
-    fragment = organize_fragment(db, user_id, fragment_id, request)
+    try:
+        fragment = update_fragment(db, user_id, fragment_id, request, expected_updated_at)
+    except FragmentChangedError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     if fragment is None:
         raise HTTPException(status_code=404, detail="未找到这条灵感碎片")
     return fragment
+
+
+@router.delete("/{fragment_id}", status_code=204)
+def remove_fragment(
+    fragment_id: int, expected_updated_at: datetime | None = None,
+    user_id: int = Depends(get_current_user_id), db: Session = Depends(get_db),
+):
+    try:
+        removed = delete_fragment(db, user_id, fragment_id, expected_updated_at)
+    except FragmentChangedError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    if not removed:
+        raise HTTPException(status_code=404, detail="未找到这条灵感碎片")

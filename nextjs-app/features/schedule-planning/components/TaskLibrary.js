@@ -5,6 +5,7 @@ import { FaChevronDown, FaChevronRight } from 'react-icons/fa';
 
 import { PanelSection } from '@/components/layout/PanelSection';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import InlineNotice from '@/components/ui/InlineNotice';
 import LoadingSpinner from '@/components/ui/LoadingSpinner';
 import { StatusBadge } from '@/components/ui/StatusBadge';
@@ -55,10 +56,10 @@ const TaskItem = ({
   const canDragTask = !isBlocked && !hasSubtasks;
 
   const renderQuickAdds = (targetTask) => (
-    <div className="flex shrink-0 flex-wrap justify-end gap-1">
-      {PERIODS.map((period) => (
+    <div className="flex flex-wrap gap-1">
+      {[null, ...PERIODS].map((period) => (
         <button
-          key={period}
+          key={period || 'auto'}
           type="button"
           draggable={false}
           onDragStart={stopDragPropagation}
@@ -66,9 +67,9 @@ const TaskItem = ({
             clickEvent.stopPropagation();
             onQuickAdd(targetTask, period);
           }}
-          className="rounded-md border border-rule bg-paper px-2.5 py-0.5 text-[11px] text-ink-body transition-colors hover:border-ink hover:text-ink"
+          className="min-h-8 rounded-md border border-rule bg-paper px-2 text-xs text-ink-body transition-colors hover:border-ink hover:text-ink"
         >
-          {period}
+          {period || '自动'}
         </button>
       ))}
     </div>
@@ -83,7 +84,7 @@ const TaskItem = ({
       }`}
     >
       <div className="space-y-3">
-        <div className="flex items-start justify-between gap-3">
+        <div className={hasSubtasks ? 'flex items-start justify-between gap-3' : 'space-y-2'}>
           <div className="w-full min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
               <h4 className="min-w-0 break-words text-sm font-semibold leading-snug text-ink">
@@ -110,12 +111,12 @@ const TaskItem = ({
             ) : null}
             {isBlocked ? <p className="mt-1 text-xs text-ink-body">等待 {task.blocking_tasks.join('、')}</p> : null}
             <div className="mt-2 flex flex-wrap items-center gap-2 font-sans text-xs tabular-nums text-ink-muted">
-              <span>预计 {task.estimated_hours} 小时</span>
+              <span>{task.remaining_minutes ? `还需 ${task.remaining_minutes} 分钟` : `预计 ${task.estimated_hours || 1} 小时`}</span>
               {hasSubtasks ? <span>已拆分 {subtasks.length} 个子任务</span> : null}
               {feedback?.message ? <span className={feedback.className}>{feedback.message}</span> : null}
             </div>
           </div>
-          <div className="flex shrink-0 items-start justify-end">
+          <div className="flex shrink-0 items-start">
             {hasSubtasks ? (
               <button
                 type="button"
@@ -123,7 +124,7 @@ const TaskItem = ({
                 onDragStart={stopDragPropagation}
                 onClick={(clickEvent) => {
                   clickEvent.stopPropagation();
-                  onToggleExpand(task.id);
+                  onToggleExpand(task.id, !expanded);
                 }}
                 aria-expanded={expanded}
                 aria-label={expanded ? `收起 ${task.title} 的子任务` : `展开 ${task.title} 的子任务`}
@@ -133,7 +134,7 @@ const TaskItem = ({
                 {expanded ? <FaChevronDown className="text-[10px]" /> : <FaChevronRight className="text-[10px]" />}
               </button>
             ) : !isBlocked ? (
-              <div className="flex flex-col items-end gap-2">
+              <div className="flex flex-wrap items-center gap-1">
                 {renderQuickAdds(task)}
                 <Button
                   type="button"
@@ -167,7 +168,7 @@ const TaskItem = ({
                   onDragStart={isBlocked ? undefined : (dragEvent) => writeTaskDragPayload(dragEvent, draggableSubtask)}
                   className={isBlocked ? 'space-y-1 px-1.5 py-1' : 'cursor-grab space-y-1 rounded-md px-1.5 py-1 hover:bg-paper-muted/60 active:cursor-grabbing'}
                 >
-                  <div className="flex items-start justify-between gap-3">
+                  <div className="space-y-1">
                     <div className="min-w-0">
                       <p
                         className={`text-xs leading-5 ${
@@ -182,8 +183,8 @@ const TaskItem = ({
                         <p className="text-[11px] leading-5 text-ink-body">{subtask.description}</p>
                       ) : null}
                     </div>
-                    <div className="flex shrink-0 flex-col items-end gap-1 text-[11px] text-ink-muted">
-                      {subtask.estimated_hours ? (
+                    <div className="flex flex-wrap items-center gap-1 text-xs text-ink-body">
+                      {subtask.remaining_minutes ? <span>还需 {subtask.remaining_minutes} 分钟</span> : subtask.estimated_hours ? (
                         <span className="font-mono tabular-nums">{subtask.estimated_hours}h</span>
                       ) : null}
                       {isBlocked ? null : renderQuickAdds(draggableSubtask)}
@@ -204,6 +205,7 @@ const TaskLibrary = () => {
   const [expandedTaskIds, setExpandedTaskIds] = useState({});
   const [decomposingTaskIds, setDecomposingTaskIds] = useState({});
   const [feedbackByTaskId, setFeedbackByTaskId] = useState({});
+  const [query, setQuery] = useState('');
 
   const normalizedTasks = useMemo(
     () =>
@@ -221,6 +223,13 @@ const TaskLibrary = () => {
       })
     );
   }, []);
+
+  const search = query.trim().toLowerCase();
+  const matches = (value) => value?.toLowerCase().includes(search);
+  const visibleTasks = search ? normalizedTasks.filter((task) =>
+    [task.title, task.project_name, task.phase_title].some(matches)
+    || task.subtasks.some((subtask) => matches(subtask.title))
+  ) : normalizedTasks;
 
   const handleDecompose = useCallback(
     async (task) => {
@@ -308,19 +317,20 @@ const TaskLibrary = () => {
       );
     }
 
+    if (!visibleTasks.length) return <p className="py-4 text-sm text-ink-body">没找到匹配的任务。</p>;
     return (
       <ol className="list-none p-0">
-        {normalizedTasks.map((task) => (
+        {visibleTasks.map((task) => (
           <TaskItem
             key={task.id}
             task={task}
-            expanded={Boolean(expandedTaskIds[task.id])}
+            expanded={expandedTaskIds[task.id] ?? Boolean(search && task.subtasks.some((subtask) => matches(subtask.title)))}
             feedback={feedbackByTaskId[task.id]}
             isDecomposing={Boolean(decomposingTaskIds[task.id])}
-            onToggleExpand={(taskId) =>
+            onToggleExpand={(taskId, nextExpanded) =>
               setExpandedTaskIds((currentState) => ({
                 ...currentState,
-                [taskId]: !currentState[taskId],
+                [taskId]: nextExpanded,
               }))
             }
             onDecompose={handleDecompose}
@@ -333,8 +343,10 @@ const TaskLibrary = () => {
 
   return (
     <PanelSection title="任务库">
+      <Input variant="boxed" type="search" aria-label="搜索任务或项目" placeholder="搜索任务或项目"
+        value={query} onChange={(event) => { setQuery(event.target.value); setExpandedTaskIds({}); }} className="mb-3" />
       <div className="flex items-center justify-between border-b border-rule pb-2.5 text-xs text-ink-muted">
-        <span className="font-sans tabular-nums">{normalizedTasks.length} 个未安排任务</span>
+        <span className="font-sans tabular-nums">{visibleTasks.length} 个未安排任务</span>
         <span>点选或拖拽加入</span>
       </div>
       <div>{renderContent()}</div>

@@ -1,11 +1,11 @@
 from sqlalchemy.orm import Session
 from typing import Optional
-from datetime import time
+from datetime import date, time
 
 from app.db.repositories.user_preferences_v2_repository import UserPreferencesV2Repository
 from app.models.user_preferences_improved import (
     UserPreferencesV2, UserPreferencesCreateV2, UserPreferencesUpdateV2, 
-    UserPreferencesSummary, DayPreferences
+    UserPreferencesSummary, DayPreferences, DayBudget
 )
 
 class UserPreferencesV2Service:
@@ -26,7 +26,7 @@ class UserPreferencesV2Service:
         """
         创建或更新用户偏好设置V2。
         """
-        create_data = self._prepare_for_db(preferences_in.model_dump())
+        create_data = self._prepare_for_db(preferences_in.model_dump(mode='json', exclude_none=True))
         create_data['user_id'] = user_id
         
         db_pref = self.user_preferences_repo.create_or_update(user_id=user_id, obj_in=create_data)
@@ -37,7 +37,7 @@ class UserPreferencesV2Service:
         更新用户偏好设置V2。
         """
         # 转换时间对象为字符串以便JSON序列化
-        update_data = self._prepare_for_db(preferences_in.model_dump(exclude_unset=True))
+        update_data = self._prepare_for_db(preferences_in.model_dump(mode='json', exclude_unset=True))
         db_pref = self.user_preferences_repo.update_by_user_id(user_id=user_id, obj_in=update_data)
         if db_pref:
             return self._db_to_pydantic(db_pref)
@@ -93,6 +93,19 @@ class UserPreferencesV2Service:
             return preferences.get_day_preferences(day_of_week)
         return None
 
+    def set_date_budget(self, user_id: int, day: date, budget: Optional[DayBudget]) -> DayPreferences:
+        preferences = self.get_user_preferences(user_id) or UserPreferencesV2(user_id=user_id)
+        weekday = preferences.get_day_preferences(day.isoweekday())
+        if budget is None:
+            weekday.date_overrides.pop(day, None)
+        else:
+            weekday.date_overrides[day] = budget
+        # Write only the calendar field, leaving the global preferences untouched.
+        self.user_preferences_repo.create_or_update(user_id=user_id, obj_in={
+            "daily_preferences": [item.model_dump(mode="json") for item in preferences.daily_preferences],
+        })
+        return weekday
+
     def _db_to_pydantic(self, db_obj) -> UserPreferencesV2:
         """
         将数据库对象转换为 Pydantic 模型。
@@ -114,12 +127,5 @@ class UserPreferencesV2Service:
             
             # 按day_of_week排序
             data['daily_preferences'] = [unique_prefs[day] for day in sorted(unique_prefs.keys())]
-            
-            for day_pref in data['daily_preferences']:
-                for slot_type in ('work_slots', 'break_slots'):
-                    for slot in day_pref.get(slot_type) or []:
-                        for field in ('start_time', 'end_time'):
-                            if isinstance(slot.get(field), time):
-                                slot[field] = slot[field].strftime('%H:%M:%S')
-        
+
         return data

@@ -528,7 +528,7 @@ function Invoke-ReleaseAction {
             -WindowStyle Hidden -PassThru
 
         Write-Host '[INFO] 等待后端健康检查...'
-        $ready = Wait-Endpoint -Url "http://127.0.0.1:$backendPort/projects/" -Headers @{ 'X-User-Id' = '1' }
+        $ready = Wait-Endpoint -Url "http://127.0.0.1:$backendPort/health"
         if (-not $ready) {
             if ($started.backend -and $started.backend.HasExited) {
                 Write-Host "[WARN] 后端进程已退出，退出码: $($started.backend.ExitCode)" -ForegroundColor Yellow

@@ -1,14 +1,13 @@
 import { format } from 'date-fns';
-import { TASK_LIBRARY_REFRESH_EVENT } from '@/features/schedule-planning/constants';
+import { PERIODS, TASK_LIBRARY_REFRESH_EVENT } from '@/features/schedule-planning/constants';
 import {
-  buildDroppedEventTimeRange,
   formatScheduleTime,
-  getDefaultPeriod,
-  getPeriodLabel,
+  getDayOfWeek,
   normalizeEvents,
-  sortEventsByTime,
 } from '@/features/schedule-planning/utils/scheduleEventUtils';
-import { createScheduleEvent, getDailySchedule } from '@/services/scheduleApi';
+import { findOpenSlot, taskMinutes } from './scheduleSlots';
+import { createScheduleEvent, getDailySchedule, getDayPreference } from '@/services/scheduleApi';
+import { invalidateCachedView } from '@/utils/viewCache';
 import { getCurrentUserId } from '@/services/userSession';
 
 /**
@@ -58,28 +57,38 @@ export function flattenSchedulableItems(unscheduledTasks = []) {
   return items.sort((a, b) => Number(b.is_overdue_scheduled) - Number(a.is_overdue_scheduled));
 }
 
-/**
- * 从项目详情页（桌面端 / 移动端）一键将某条任务或子任务加入今日日程。
- */
-export async function quickScheduleTaskForToday(task, { targetDate = new Date(), periodLabel = null } = {}) {
-  if (!task?.id) {
-    return { data: null, error: '无效的任务信息' };
-  }
-
-  const resolvedPeriod = periodLabel || getDefaultPeriod(targetDate);
-  const dateStr = format(targetDate, 'yyyy-MM-dd');
-
-  const dailyRes = await getDailySchedule(dateStr);
+async function lookupPlacement(date, minutes, period, allowFallback = false) {
+  const [dailyRes, dayRes] = await Promise.all([
+    getDailySchedule(format(date, 'yyyy-MM-dd')), getDayPreference(getDayOfWeek(date)),
+  ]);
   if (dailyRes?.error) return dailyRes;
-  const existing = sortEventsByTime(normalizeEvents(dailyRes.data));
-  const periodEvents = existing.filter((event) => getPeriodLabel(event) === resolvedPeriod && event.status !== 'canceled');
+  const options = { date, events: normalizeEvents(dailyRes.data), preference: dayRes?.data, minutes };
+  const slot = findOpenSlot({ ...options, period }) || (allowFallback && period && findOpenSlot(options));
+  if (!slot) return { data: null, error: '今天没有足够的连续空档，请在日程中选择其他日期。' };
+  return { data: slot };
+}
 
-  const { start, end } = buildDroppedEventTimeRange(
-    targetDate,
-    task.estimated_hours,
-    resolvedPeriod,
-    periodEvents
-  );
+export async function quickScheduleTodoForToday(todo, userId) {
+  const date = new Date();
+  const minutes = Math.max(15, Math.min(240, Math.round(Number(todo.estimatedMinutes) || 30)));
+  const period = PERIODS.includes(todo.suggestedPeriod) ? todo.suggestedPeriod : null;
+  const { data: slot, error } = await lookupPlacement(date, minutes, period, true);
+  if (error) return { error };
+  const result = await createScheduleEvent({
+    user_id: userId, title: todo.title, description: todo.description || '来自灵感助手的零散待办',
+    start_time: formatScheduleTime(slot.start), end_time: formatScheduleTime(slot.end),
+    is_flexible: true, source_type: 'custom', source_id: null, status: 'pending',
+  });
+  if (!result.error) invalidateCachedView(`schedule:u${userId}:${format(date, 'yyyy-MM-dd')}`);
+  return { ...result, time: format(slot.start, 'HH:mm') };
+}
+
+export async function quickScheduleTaskForToday(task, { targetDate = new Date(), periodLabel = null } = {}) {
+  if (!task?.id) return { data: null, error: '无效的任务信息' };
+  const dateStr = format(targetDate, 'yyyy-MM-dd');
+  const { data: slot, error } = await lookupPlacement(targetDate, taskMinutes(task.estimated_hours, task.remaining_minutes), periodLabel);
+  if (error) return { data: null, error };
+  const { start, end } = slot;
 
   const sourceType =
     String(task.kind || task.source_type || 'task').toLowerCase() === 'subtask' ? 'subtask' : 'task';
@@ -100,6 +109,7 @@ export async function quickScheduleTaskForToday(task, { targetDate = new Date(),
   const result = await createScheduleEvent(payload, { idempotencyKey });
 
   if (!result?.error && typeof window !== 'undefined') {
+    invalidateCachedView(`schedule:u${getCurrentUserId()}:${dateStr}`);
     window.dispatchEvent(
       new CustomEvent(TASK_LIBRARY_REFRESH_EVENT, {
         detail: { taskId: task.id, reason: 'task_scheduled', sourceType },

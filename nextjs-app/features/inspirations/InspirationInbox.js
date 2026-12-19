@@ -139,7 +139,7 @@ export default function InspirationInbox({ actions, onOrganizeInbox } = {}) {
         </div>
       </form>
 
-      {!setRightSidebarContent ? <InspirationRecords captureVersion={captureVersion} /> : null}
+      {!setRightSidebarContent ? <InspirationRecords captureVersion={captureVersion} swipeActions /> : null}
     </div>
   );
 }

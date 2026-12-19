@@ -2,22 +2,34 @@ import { addDays, format } from 'date-fns';
 import { getDeviceEndpoints } from '@/services/deviceEndpoints';
 import { getAppVersionInfo } from '@/services/nativeBridge';
 import { formatScheduleTime } from '@/features/schedule-planning/utils/scheduleEventUtils';
+import { buildRollingPlan } from '@/features/schedule-planning/utils/rollingPlan';
+import { findConflict, freeIntervals, preferenceForDate, taskMinutes } from '@/features/schedule-planning/utils/scheduleSlots';
 import { newLocalId, readWorkspaceRevision, transactWorkspace } from './workspace';
 
 const done = (value) => ['done', 'completed'].includes(normalize(value));
 const today = (date) => format(date, 'yyyy-MM-dd');
 const normalize = (value) => String(value ?? '').toLowerCase();
+const defaultWorkSlots = [
+  { start_time: '09:00', end_time: '12:00' }, { start_time: '14:00', end_time: '18:00' },
+];
+// The RPC returns stored JSON directly. Match UserPreferencesV2's seven-day
+// defaults even when the database contains a partial week or an empty array.
 const defaultDay = (day_of_week) => ({
   day_of_week, is_workday: day_of_week <= 5, max_daily_hours: day_of_week <= 5 ? 8 : 0,
-  work_slots: [], break_slots: [],
+  work_slots: day_of_week <= 5 ? defaultWorkSlots : [],
+  break_slots: day_of_week <= 5 ? [{ start_time: '12:00', end_time: '14:00', break_type: 'lunch' }] : [],
 });
 const defaultPreferences = {
   user_id: 1, default_task_duration: 1, auto_schedule_enabled: true,
   daily_preferences: Array.from({ length: 7 }, (_, index) => defaultDay(index + 1)),
 };
-const defaultWorkSlots = [
-  { start_time: '09:00', end_time: '12:00' }, { start_time: '13:00', end_time: '18:00' },
-];
+function preferenceView(preferences) {
+  const days = new Map(preferences?.daily_preferences?.map((day) => [day.day_of_week, day]));
+  return {
+    ...defaultPreferences, ...preferences,
+    daily_preferences: defaultPreferences.daily_preferences.map((day) => days.get(day.day_of_week) ?? day),
+  };
+}
 
 function find(rows, id) {
   const row = rows.find((item) => item.id === Number(id));
@@ -63,6 +75,21 @@ function requireText(value, label, max = 255) {
   if (!text || text.length > max) throw new Error(`${label}须为 1 到 ${max} 个字符`);
   return text;
 }
+
+function inspirationChanges(body) {
+  const changes = {};
+  if ('content' in body) changes.content = requireText(body.content, '灵感', 4000);
+  if ('summary' in body) changes.summary = requireText(body.summary, '摘要', 500);
+  if ('tags' in body) {
+    if (!Array.isArray(body.tags) || body.tags.length > 8) throw new Error('最多添加 8 个标签');
+    changes.tags = [...new Set(body.tags.map((tag) => requireText(tag, '标签', 40)))];
+  }
+  if (!Object.keys(changes).length || Object.keys(changes).length !== Object.keys(body).length) {
+    throw new Error('请填写要修改的灵感内容、摘要或标签');
+  }
+  return changes;
+}
+
 function groupRows(rows, field) {
   const groups = new Map();
   for (const row of rows) {
@@ -245,91 +272,54 @@ function availableTaskEntries(db, relations = taskRelations(db)) {
 
   return entries.sort((a, b) => Number(b.is_overdue_scheduled) - Number(a.is_overdue_scheduled));
 }
-function elapsedWorkSeconds(log, end) {
-  const activeSeconds = log.resumed_at ? Math.max(0, Math.floor((+new Date(end) - +new Date(log.resumed_at)) / 1000)) : 0;
-  return log.elapsed_seconds + activeSeconds;
+function completedFields(status) {
+  return done(status) ? { status, remaining_minutes: null, defer_until: null } : { status };
+}
+
+function archivedStatus(event, status, completion = 'task') {
+  const log = event.work_log;
+  if (!log || log.completion) return { status };
+  return { status, work_log: { ...log, resumed_at: null, completion: done(status) ? completion : null } };
 }
 
 function setTaskStatus(db, update, type, source, status, currentEventId) {
   const task = type === 'subtask' ? find(db.tasks, source.task_id) : source;
   const children = db.subtasks.filter((row) => row.task_id === task.id);
   const finishPlacements = (sourceType, ids) => {
-    const now = new Date().toISOString();
     for (const event of db.events) {
       if (event.id !== currentEventId && event.source_type === sourceType && ids.includes(event.source_id) &&
           ['pending', 'in_progress'].includes(event.status) && +new Date(event.end_time) > getTodayStartMs()) {
-        const updates = {
-          status: 'completed',
-          actual_end_time: event.actual_end_time || (event.actual_start_time ? now : null),
-        };
-        const log = event.work_log;
-        if (event.actual_start_time && !event.actual_end_time && log?.planned_seconds != null) {
-          updates.work_log = { ...log, resumed_at: null, completion: 'task', elapsed_seconds: elapsedWorkSeconds(log, now) };
-        }
-        update('events', event, updates);
+        update('events', event, archivedStatus(event, 'completed'));
       }
     }
   };
   if (type === 'subtask') {
-    update('subtasks', source, { status });
+    update('subtasks', source, completedFields(status));
     if (done(status)) finishPlacements('subtask', [source.id]);
     status = children.every((child) => done(child.status)) ? 'completed'
       : children.some((child) => child.status !== 'pending') ? 'in_progress' : 'pending';
   }
-  update('tasks', task, { status });
+  update('tasks', task, completedFields(status));
   if (done(status)) {
     finishPlacements('task', [task.id]);
     for (const child of children) {
-      if (!done(child.status)) update('subtasks', child, { status: 'completed' });
+      if (!done(child.status)) update('subtasks', child, completedFields('completed'));
     }
     finishPlacements('subtask', children.map((child) => child.id));
   }
 }
-function setEventStatus(db, update, event, status, timerAction = null) {
+function setEventStatus(db, update, event, status) {
   const source = eventSource(db, event);
-  const linked = source && ['task', 'subtask'].includes(event.source_type);
-  const log = event.work_log;
-  const finishSegment = timerAction === 'finish_segment';
-  if (finishSegment && (!linked || !event.actual_start_time)) throw new Error('开始任务计时后，才能结束本段');
-  if (timerAction && log?.completion && ['start', 'pause'].includes(timerAction)) throw new Error('本段已记录，请续排下一段');
-  if (timerAction && (log?.completion === 'task' || (log?.completion === 'segment' && finishSegment))) return eventView(db, event);
-  if (event.status === 'canceled' && status !== 'canceled') throw new Error('已取消的日程事项无法操作计时器');
+  if (event.status === 'canceled' && status !== 'canceled') throw new Error('日程已取消，请刷新后重试。');
   if (source && done(source.status) && status === 'in_progress' && !done(event.status)) {
     throw new Error('项目任务已完成，请先在项目中重新打开任务');
   }
-  const now = new Date().toISOString();
-  const updates = { status };
-  if (linked && timerAction && (timerAction === 'start' || event.actual_start_time)) {
-    const workLog = {
-      ...log,
-      planned_seconds: log?.planned_seconds ?? Math.max(0, Math.floor((+new Date(event.end_time) - +new Date(event.start_time)) / 1000)),
-      elapsed_seconds: log?.elapsed_seconds ?? 0,
-      resumed_at: log?.planned_seconds == null && event.status === 'in_progress' ? event.actual_start_time : log?.resumed_at,
-    };
-    if (timerAction === 'start') {
-      workLog.resumed_at ||= now;
-    } else {
-      workLog.elapsed_seconds = elapsedWorkSeconds(workLog, now);
-      workLog.resumed_at = null;
-      if (done(status)) workLog.completion = finishSegment ? 'segment' : 'task';
-    }
-    updates.work_log = workLog;
-  }
-  if (status === 'in_progress') {
-    if (done(event.status) || !event.actual_start_time) event.actual_start_time = now;
-    event.actual_end_time = null;
-  } else if (done(status)) {
-    event.actual_start_time ??= now;
-    event.actual_end_time = done(event.status) ? event.actual_end_time || now : now;
-  } else if (status === 'pending') {
-    event.actual_end_time = null;
-  }
-  update('events', event, updates);
-  if (linked && !finishSegment && status !== 'canceled') {
+  update('events', event, archivedStatus(event, status));
+  if (source && ['task', 'subtask'].includes(event.source_type) && status !== 'canceled') {
     setTaskStatus(db, update, event.source_type, source, status, event.id);
   }
-  return eventView(db, event);
 }
+
 function createEvent(add, body) {
   if (!(+new Date(body.end_time) > +new Date(body.start_time))) throw new Error('结束时间须晚于开始时间');
   return add('events', {
@@ -338,67 +328,130 @@ function createEvent(add, body) {
   });
 }
 
-function continueEvent(db, add, original, notBefore) {
-  if (original.work_log?.completion !== 'segment') throw new Error('请先结束任务的当前时段');
-  const earliest = new Date(notBefore);
-  if (!Number.isFinite(+earliest)) throw new Error('需要有效的续排时间');
-  const replay = db.events.find((event) => event.status !== 'canceled' && event.work_log?.continued_from === original.id);
-  if (replay) return eventView(db, replay);
-  const source = eventSource(db, original);
-  if (!source) throw new Error('找不到对应的项目任务');
-  const task = original.source_type === 'subtask' ? find(db.tasks, source.task_id) : source;
-  if (done(source.status) || done(task.status)) throw new Error('已完成的任务无需安排日程');
-  if (find(db.projects, task.project_id).status !== 'in_progress') throw new Error('请先将项目设为进行中');
-  if (original.source_type === 'task' && db.subtasks.some((row) => row.task_id === task.id)) {
-    throw new Error('此任务已拆分，请安排其中的子任务');
-  }
-  const existing = db.events.find((event) => event.source_type === original.source_type &&
-    event.source_id === original.source_id && ['pending', 'in_progress'].includes(event.status) &&
-    +new Date(event.end_time) > +new Date(`${today(earliest)}T00:00:00`));
-  if (existing) return eventView(db, existing);
-
-  const minimum = 15 * 60000;
-  const duration = Math.max(minimum, original.work_log.planned_seconds * 1000);
-  for (let offset = 0; offset < 14; offset += 1) {
-    const day = today(addDays(earliest, offset));
-    const weekday = new Date(`${day}T12:00:00`).getDay() || 7;
-    const preference = db.preferences?.daily_preferences?.find((item) => item.day_of_week === weekday) ?? defaultDay(weekday);
-    if (!preference.is_workday || preference.max_daily_hours === 0) continue;
-    const timestamp = (value) => +new Date(`${day}T${value}`);
-    const weekdayName = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][weekday - 1];
-    const busy = eventsForDay(db, day).filter((event) => event.status !== 'canceled').map((event) => [
-      +new Date(event.start_time) - minimum, +new Date(event.end_time) + minimum,
-    ]);
-    const breaks = preference.break_slots?.length ? preference.break_slots : [{ start_time: '12:00', end_time: '13:00' }];
-    busy.push(...breaks.map((slot) => [timestamp(slot.start_time), timestamp(slot.end_time)]));
-    for (const habit of db.habits) {
-      if (habit.repeat_days?.includes(weekdayName)) busy.push([timestamp(habit.start_time) - minimum, timestamp(habit.end_time) + minimum]);
-    }
-    busy.sort(([left], [right]) => left - right);
-    const slots = preference.work_slots?.length ? preference.work_slots : defaultWorkSlots;
-    for (const slot of [...slots].sort((a, b) => a.start_time.localeCompare(b.start_time))) {
-      let start = Math.max(+earliest, timestamp(slot.start_time));
-      const end = timestamp(slot.end_time);
-      for (const [busyStart, busyEnd] of [...busy, [end, end]]) {
-        if (start >= end) break;
-        const freeEnd = Math.min(busyStart, end, start + duration);
-        if (freeEnd - start >= minimum) {
-          return eventView(db, createEvent(add, {
-            title: original.title, description: original.description, source_type: original.source_type,
-            source_id: original.source_id, start_time: formatScheduleTime(new Date(start)),
-            end_time: formatScheduleTime(new Date(freeEnd)), is_flexible: true, work_log: { continued_from: original.id },
-          }));
-        }
-        start = Math.max(start, busyEnd);
-      }
-    }
-  }
-  throw new Error('未来两周没有合适的工作空档');
+function preferenceOn(db, day) {
+  const date = new Date(`${day}T12:00:00`);
+  const weekday = date.getDay() || 7;
+  const weekly = db.preferences?.daily_preferences?.find((item) => item.day_of_week === weekday);
+  return preferenceForDate(weekly ?? defaultDay(weekday), date);
 }
-function generateSchedule(db, add, day, force) {
+
+function planningInputs(db, fromDate) {
+  const start = +new Date(`${fromDate}T00:00:00`);
+  if (!Number.isFinite(start)) throw new Error('需要有效的规划日期');
+  const previous = new Map();
+  const events = [];
+  for (const event of db.events) {
+    if (event.status === 'canceled') continue;
+    if (+new Date(event.end_time) > start) {
+      events.push(event);
+    } else if (done(event.status) && event.work_log?.completion === 'segment') {
+      const key = `${event.source_type}:${event.source_id}`;
+      previous.set(key, (previous.get(key) || 0) + (event.work_log.elapsed_seconds || 0));
+    }
+  }
+  const { projects, subtasks, phases } = taskRelations(db);
+  const outlines = new Set(db.phases.filter((phase) => !phase.is_expanded && !done(phase.status)).map((phase) => phase.project_id));
+  const tasks = [];
+  for (const parent of db.tasks) {
+    const project = projects.get(parent.project_id);
+    if (done(parent.status) || project?.status !== 'in_progress') continue;
+    const phase = phases.get(parent.phase_id);
+    const children = subtasks.get(parent.id);
+    const kind = children?.length ? 'subtask' : 'task';
+    for (const source of children || [parent]) {
+      if (done(source.status)) continue;
+      tasks.push({
+        id: source.id, kind, title: source.title, description: source.description, estimated_hours: source.estimated_hours,
+        remaining_minutes: source.remaining_minutes, defer_until: source.defer_until,
+        project_id: project.id, project_name: project.name, priority: project.priority,
+        start_date: project.start_date, end_date: project.end_date, parent_order: parent.order, order: source.order,
+        phase_id: phase?.id, phase_title: phase?.title, phase_order: phase?.order,
+        phase_deliverable: phase?.deliverable, project_has_outline: outlines.has(project.id),
+        blocking_tasks: parent.blocking_tasks || [], previous_seconds: previous.get(`${kind}:${source.id}`) || 0,
+      });
+    }
+  }
+  return { ...preferenceView(db.preferences), tasks, events, habits: db.habits };
+}
+
+function updateTaskProgress(db, add, update, body) {
+  const { source_type: kind, source_id: id, action, remaining_minutes: minutes, defer_until: until } = body;
+  const source = eventSource(db, body);
+  if (!source || !['task', 'subtask'].includes(kind)) throw new Error('找不到对应的项目任务');
+  const task = kind === 'subtask' ? find(db.tasks, source.task_id) : source;
+  const table = kind === 'subtask' ? 'subtasks' : 'tasks';
+  if (!['complete', 'remaining', 'defer'].includes(action) ||
+      (action === 'remaining' && (!Number.isInteger(minutes) || minutes < 1 || minutes > 600000)) ||
+      ((action === 'defer' || until) && !Number.isFinite(+new Date(until || '')))) throw new Error('无效的任务进度');
+  let event = null;
+  if (body.event_id) {
+    event = find(db.events, body.event_id);
+    if (event.source_type !== kind || event.source_id !== id || !['pending', 'in_progress'].includes(event.status)) {
+      throw new Error('日程已变化，请刷新后重试。');
+    }
+  } else {
+    const start = +new Date(body.start_time);
+    if (!(+new Date(body.end_time) > start) || (source.defer_until && +new Date(source.defer_until) > start) ||
+        done(source.status) || done(task.status) || task.blocking_tasks?.length ||
+        find(db.projects, task.project_id).status !== 'in_progress' ||
+        (kind === 'task' && db.subtasks.some((child) => child.task_id === id)) ||
+        db.events.some((row) => row.source_type === kind && row.source_id === id &&
+          ['pending', 'in_progress'].includes(row.status) && +new Date(row.end_time) > getTodayStartMs())) {
+      throw new Error('任务安排已变化，请刷新后重试。');
+    }
+    if (action === 'complete') {
+      event = createEvent(add, {
+        source_id: id, source_type: kind, title: source.title, description: source.description,
+        start_time: body.start_time, end_time: body.end_time, is_flexible: true,
+      });
+    }
+  }
+  let phase = {};
+  if (action === 'complete') {
+    setEventStatus(db, update, event, 'completed');
+    if (task.phase_id && db.tasks.filter((row) => row.phase_id === task.phase_id).every((row) => done(row.status))) {
+      phase = { phase_completed: true, completed_phase_id: task.phase_id, project_id: task.project_id,
+        completed_phase_title: db.phases.find((row) => row.id === task.phase_id)?.title };
+    }
+  } else {
+    if (done(source.status) || done(task.status)) throw new Error('任务已完成，请刷新后重试。');
+    if (action === 'remaining') setTaskStatus(db, update, kind, source, 'in_progress');
+    update(table, source, { ...(action === 'remaining' ? { remaining_minutes: minutes } : {}), defer_until: until || null });
+    if (event) update('events', event, archivedStatus(event, event.work_log?.elapsed_seconds ? 'completed' : 'canceled', 'segment'));
+  }
+  return { action, event_id: event?.id, remaining_minutes: source.remaining_minutes, defer_until: source.defer_until, ...phase };
+}
+
+function fixPlannedBlocks(db, add, body) {
+  const { schedule_date: day, not_before: notBefore, blocks } = body;
+  const now = new Date(notBefore);
+  const input = planningInputs(db, today(now));
+  const plan = buildRollingPlan(input, now, new Date(`${day}T00:00:00`), body.today_tasks, body.today_route);
+  const proposed = plan.days.find((item) => item.key === day)?.blocks || [];
+  const seen = new Set();
+  // Validate every selection against the same IndexedDB transaction before creating any records.
+  const approved = blocks.map((block) => {
+    const key = block.source_type + ':' + block.source_id;
+    const proposal = proposed.find((item) => item.key === key && !item.reservation &&
+      item.start === +new Date(block.start_time) && item.end === +new Date(block.end_time));
+    if (!proposal || seen.has(key)) throw new Error('可用时间已变化，请查看更新后的安排。');
+    seen.add(key);
+    return { ...block, title: proposal.task.title, description: proposal.task.description, is_flexible: false };
+  });
+  for (const event of approved) createEvent(add, event);
+  const result = body.include_habits ? generateSchedule(db, add, day, false, notBefore, true)
+    : { events: eventsOn(db, day), scheduling_summary: { habit_count: 0 } };
+  result.scheduling_summary.scheduled_count = approved.length;
+  return result;
+}
+
+function generateSchedule(db, add, day, force, notBefore, habitsOnly = false) {
   if (!day || Number.isNaN(+new Date(`${day}T00:00:00`))) throw new Error('需要有效的排程日期');
   const weekday = new Date(`${day}T12:00:00`).getDay() || 7;
   const time = (value) => +new Date(`${day}T${value}`);
+  const earliest = notBefore ? +new Date(notBefore) : time('00:00');
+  if (!Number.isFinite(earliest)) throw new Error('需要有效的排程起点');
+  const summary = { scheduled_count: 0, habit_count: 0, unscheduled: [] };
   const weekdayName = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][weekday - 1];
   const dayEvents = eventsForDay(db, day);
   const existingHabits = new Set(dayEvents.filter((event) => event.source_type === 'habit').map((event) => event.source_id));
@@ -406,75 +459,81 @@ function generateSchedule(db, add, day, force) {
     if (!habit.repeat_days?.includes(weekdayName) || existingHabits.has(habit.id)) continue;
     const start = time(habit.start_time);
     const end = time(habit.end_time);
-    if (!(end > start)) continue;
+    if (!(end > start) || start < earliest || findConflict(dayEvents, start, end)) continue;
+    summary.habit_count += 1;
     dayEvents.push(createEvent(add, {
       title: habit.name, description: habit.description, source_id: habit.id, source_type: 'habit',
       start_time: formatScheduleTime(new Date(start)), end_time: formatScheduleTime(new Date(end)), is_flexible: false,
     }));
   }
-  const preference = db.preferences?.daily_preferences?.find((item) => item.day_of_week === weekday) ?? defaultDay(weekday);
-  if (!preference.is_workday && !force) return { events: eventsOn(db, day) };
-  const slots = preference.work_slots?.length ? preference.work_slots : defaultWorkSlots;
-  const workWindows = slots.map((slot) => [time(slot.start_time), time(slot.end_time)]);
+  if (habitsOnly) return { events: eventsOn(db, day), scheduling_summary: summary };
+  const preference = preferenceOn(db, day);
+  const restDay = !preference.is_workday || preference.max_daily_hours === 0;
+  summary.forced_workday = restDay && force;
+  const slots = preference.work_slots?.length && !restDay ? preference.work_slots : defaultWorkSlots;
+  const workWindows = slots.map((slot) => [Math.max(earliest, time(slot.start_time)), time(slot.end_time)]);
   const busy = (preference.break_slots || []).map((slot) => [time(slot.start_time), time(slot.end_time)]);
   const scheduledTodayKeys = new Set();
+  const dayStart = time('00:00');
+  const dayEnd = +addDays(new Date(dayStart), 1);
   let used = 0;
   for (const event of dayEvents) {
-      if (normalize(event.status) !== 'canceled' && event.source_id != null && event.work_log?.completion !== 'segment') {
+    if (event.status === 'canceled') continue;
+    if (event.source_id != null && event.work_log?.completion !== 'segment') {
       scheduledTodayKeys.add(`${normalize(event.source_type)}:${event.source_id}`);
     }
-    if (event.status === 'canceled') continue;
-    const start = +new Date(event.start_time);
-    const end = +new Date(event.end_time);
+    const start = Math.max(dayStart, +new Date(event.start_time));
+    const end = Math.min(dayEnd, +new Date(event.end_time));
     busy.push([start, end]);
     if (['task', 'subtask'].includes(event.source_type)) used += end - start;
   }
-  busy.sort((a, b) => a[0] - b[0]);
-  let remaining = (Number(preference.max_daily_hours) || (force ? 8 : 0)) * 3600000 - used;
-  const minChunkMs = 45 * 60000;
-  const minDurationMs = 15 * 60000;
-  let created = 0;
-  const entries = remaining >= minDurationMs ? availableTaskEntries(db) : [];
-  for (const entry of entries) {
-    if (remaining < minDurationMs) break;
+
+  const free = freeIntervals(workWindows, busy);
+  const hours = restDay ? (force ? 8 : 0) : (preference.max_daily_hours ?? 8);
+  let remaining = hours * 3600000 - used;
+  for (const entry of availableTaskEntries(db)) {
     const sourceType = entry.subtasks.length > 0 ? 'subtask' : 'task';
     const candidates = entry.subtasks.length > 0 ? entry.subtasks : [entry.task];
     for (const candidate of candidates) {
-      if (remaining < minDurationMs) break;
       if (scheduledTodayKeys.has(`${sourceType}:${candidate.id}`)) continue;
-      const fullDuration = Math.max(15, (Number(candidate.estimated_hours) || 1) * 60) * 60000;
-      let placement = null;
-      for (const [slotStart, end] of workWindows) {
-        let start = slotStart;
-        for (const [begin, finish] of busy) {
-          if (start + fullDuration <= begin) break;
-          if (start < finish) start = finish;
-        }
-        const avail = Math.min(end - start, remaining);
-        if (!Number.isFinite(start)) continue;
-        if (avail >= fullDuration) {
-          placement = { start, duration: fullDuration };
+      const fullDuration = taskMinutes(candidate.estimated_hours, candidate.remaining_minutes) * 60000;
+      const earliestStart = candidate.defer_until ? +new Date(candidate.defer_until) : 0;
+      let slot = null;
+      let duration = 0;
+      for (const range of free) {
+        const available = Math.min(range[1] - Math.max(range[0], earliestStart), remaining);
+        if (available >= fullDuration) {
+          slot = range;
+          duration = fullDuration;
           break;
         }
-        if (fullDuration >= 90 * 60000 && avail >= minChunkMs && avail > (placement?.duration ?? 0)) {
-          placement = { start, duration: avail };
+        if (fullDuration >= 90 * 60000 && available >= 45 * 60000 && available > duration) {
+          slot = range;
+          duration = available;
         }
       }
-      if (!placement) continue;
-      const { start, duration } = placement;
+      if (!slot) {
+        summary.unscheduled.push({
+          source_type: sourceType, source_id: candidate.id, title: candidate.title, project_id: entry.task.project_id,
+          reason: restDay && !force ? '当天为休息日' : '剩余工作时间不足',
+        });
+        continue;
+      }
+      const start = Math.max(slot[0], earliestStart);
+      if (start > slot[0]) free.splice(free.indexOf(slot), 0, [slot[0], start]);
       const end = start + duration;
       createEvent(add, {
         title: candidate.title, description: candidate.description, source_id: candidate.id, source_type: sourceType,
         start_time: formatScheduleTime(new Date(start)), end_time: formatScheduleTime(new Date(end)),
         is_flexible: true,
       });
-      const later = busy.findIndex(([begin]) => begin > start);
-      busy.splice(later < 0 ? busy.length : later, 0, [start, end]);
+      slot[0] = end;
       remaining -= duration;
-      created += 1;
+      summary.scheduled_count += 1;
     }
   }
-  return { events: eventsOn(db, day), scheduling_summary: { created_count: created, scheduled_count: created } };
+  summary.created_count = summary.scheduled_count + summary.habit_count;
+  return { events: eventsOn(db, day), scheduling_summary: summary };
 }
 
 function handle(db, path, method, params, body, recordChange = () => {}) {
@@ -557,9 +616,30 @@ function handle(db, path, method, params, body, recordChange = () => {}) {
     return Object.keys(fields).length ? update(resource, row, fields) : row;
   }
   if (resource === 'schedules') {
+    if (id === 'planning' && method === 'GET') return planningInputs(db, params.get('from_date'));
+    if (id === 'placements' && method === 'POST') return fixPlannedBlocks(db, add, body);
+    if (id === 'capacity' && method === 'PUT') {
+      const date = new Date(`${action}T12:00:00`);
+      if (!Number.isFinite(+date) || today(date) !== action) throw new Error('需要有效的排程日期');
+      const { budget } = body;
+      const clock = (value) => /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/.test(value);
+      if (budget !== null && (!clock(budget?.start_time) || !clock(budget.end_time) ||
+          budget.end_time <= budget.start_time || !Number.isFinite(budget.max_daily_hours) ||
+          budget.max_daily_hours < 0 || budget.max_daily_hours > 24)) throw new Error('请检查起止时间和工作时长');
+      const preferences = preferenceView(db.preferences);
+      const index = (date.getDay() || 7) - 1;
+      const weekly = preferences.daily_preferences[index];
+      const overrides = { ...weekly.date_overrides };
+      if (budget === null) delete overrides[action];
+      else overrides[action] = budget;
+      preferences.daily_preferences[index] = { ...weekly, date_overrides: overrides };
+      db.preferences = preferences;
+      recordChange('preferences', 1, { ...db.preferences, id: 1 });
+      return preferences.daily_preferences[index];
+    }
     if (id === 'daily') {
       return method === 'GET' ? eventsOn(db, action)
-        : generateSchedule(db, add, params.get('schedule_date'), params.get('force_workday') === 'true');
+        : generateSchedule(db, add, params.get('schedule_date'), params.get('force_workday') === 'true', params.get('not_before'));
     }
     if (id === 'tasks' && action === 'unscheduled') {
       const relations = taskRelations(db);
@@ -570,51 +650,9 @@ function handle(db, path, method, params, body, recordChange = () => {}) {
         })
       );
     }
-    if (id === 'tasks' && qualifier === 'timers') {
-      const key = params.get('source_type');
-      const events = db.events.filter((row) => row.source_id === Number(action) && row.source_type === key);
-      const eventId = params.get('event_id');
-      const event = eventId === null
-        ? events.find((row) => row.status === 'in_progress') ??
-          events.find((row) => today(new Date(row.start_time)) === today(new Date())) ?? events.at(-1)
-        : events.find((row) => row.id === Number(eventId));
-      if (!event) throw new Error('找不到相应的日程');
-      const timerAction = params.get('action');
-      if (timerAction === 'pause' && done(event.status)) {
-        throw new Error('已完成的日程事项不支持暂停，如需重开请使用开始');
-      }
-      const timerStatuses = { start: 'in_progress', pause: 'pending', stop: 'completed', finish_segment: 'completed' };
-      if (!Object.hasOwn(timerStatuses, timerAction)) throw new Error('不支持的计时动作');
-      const nextStatus = timerStatuses[timerAction];
-      const updated = setEventStatus(db, update, event, nextStatus, timerAction);
-      let phaseCompletion = {};
-      if (timerAction === 'stop' && updated.project_id) {
-        const source = eventSource(db, event);
-        const parentTask = source?.task_id ? db.tasks.find((item) => item.id === source.task_id) : source;
-        if (parentTask?.phase_id) {
-          const phaseTasks = db.tasks.filter((item) => item.phase_id === parentTask.phase_id);
-          if (phaseTasks.length > 0 && phaseTasks.every((item) => done(item.status))) {
-            const phase = db.phases.find((item) => item.id === parentTask.phase_id);
-            phaseCompletion = {
-              phase_completed: true,
-              completed_phase_id: parentTask.phase_id,
-              completed_phase_title: phase?.title ?? null,
-              project_id: parentTask.project_id,
-            };
-          }
-        }
-      }
-      return {
-        ...updated,
-        event_status: event.status,
-        ...phaseCompletion,
-      };
-    }
-    if (id === 'events') {
-      if (method === 'POST' && qualifier === 'continue') {
-        return continueEvent(db, add, find(db.events, action), body.not_before);
-      }
-      if (method === 'POST') {
+    if (id === 'progress' && method === 'POST') return updateTaskProgress(db, add, update, body);
+    if (id === 'events' && !qualifier) {
+      if (!action && method === 'POST') {
         if (body.source_id && ['task', 'subtask'].includes(body.source_type)) {
           const source = eventSource(db, body);
           if (!source) throw new Error('找不到对应的项目任务');
@@ -635,8 +673,14 @@ function handle(db, path, method, params, body, recordChange = () => {}) {
         }
         return eventView(db, createEvent(add, body));
       }
-      if (method === 'DELETE') return remove('events', action);
       const event = find(db.events, action);
+      if (method === 'DELETE') {
+        if (params.get('only_unstarted') === 'true' && (event.status !== 'pending' || event.actual_start_time ||
+            !['task', 'subtask'].includes(event.source_type) || event.work_log?.elapsed_seconds)) {
+          throw new Error('只能解除尚未开始的项目任务，请刷新日程。');
+        }
+        return remove('events', action);
+      }
       const start = body.start_time ?? event.start_time;
       const end = body.end_time ?? event.end_time;
       if (!(+new Date(end) > +new Date(start))) throw new Error('结束时间须晚于开始时间');
@@ -645,12 +689,22 @@ function handle(db, path, method, params, body, recordChange = () => {}) {
     }
   }
   if (resource === 'inspirations') {
-    if (method === 'POST') return add('inspirations', {
+    if (!id && method === 'POST') return add('inspirations', {
       content: requireText(body.content, '灵感', 4000), user_id: 1, summary: null, tags: [],
     });
-    if (id && method === 'PATCH') {
-      return update('inspirations', find(db.inspirations, id), { summary: body.summary, tags: body.tags || [] });
+    if (id && (method === 'PATCH' || method === 'DELETE')) {
+      const row = find(db.inspirations, id);
+      const expected = params.get('expected_updated_at');
+      if (expected && expected !== row.updated_at) {
+        throw new Error('这条灵感已在其他地方修改。请取消后查看最新内容，再试一次。');
+      }
+      if (method === 'DELETE') {
+        remove('inspirations', id);
+        return null;
+      }
+      return update('inspirations', row, inspirationChanges(body));
     }
+    if (method !== 'GET' || id) throw new Error('不支持的灵感操作');
     const status = params.get('status') || 'inbox';
     const query = normalize(params.get('query')).trim();
     const offset = Number(params.get('offset')) || 0;
@@ -671,10 +725,10 @@ function handle(db, path, method, params, body, recordChange = () => {}) {
       return db.preferences?.daily_preferences?.find((row) => row.day_of_week === Number(action)) ?? defaultDay(Number(action));
     }
     if (method !== 'GET') {
-      db.preferences = { ...defaultPreferences, ...body, user_id: 1 };
+      db.preferences = preferenceView({ ...db.preferences, ...body, user_id: 1 });
       recordChange('preferences', 1, { ...db.preferences, id: 1 });
     }
-    return db.preferences ?? defaultPreferences;
+    return preferenceView(db.preferences);
   }
   if (resource === 'ai_project' && id === 'status') return { available: false, configured: false };
   throw new Error('此操作尚未接入本机工作台');

@@ -145,6 +145,8 @@ def db_subtask_to_model(db_subtask: TaskDB) -> Subtask:
         description=db_subtask.description,
         status=TaskStatus(db_subtask.status) if db_subtask.status else TaskStatus.PENDING,
         estimated_hours=db_subtask.estimated_hours,
+        remaining_minutes=vars(db_subtask).get("remaining_minutes"),
+        defer_until=vars(db_subtask).get("defer_until"),
         order=db_subtask.order or 1,
         created_at=db_subtask.created_at,
         updated_at=db_subtask.updated_at
@@ -208,6 +210,8 @@ def db_task_to_model(
         "description": db_task.description,
         "status": task_status,
         "estimated_hours": db_task.estimated_hours,
+        "remaining_minutes": vars(db_task).get("remaining_minutes"),
+        "defer_until": vars(db_task).get("defer_until"),
         "order": db_task.order or 1,
         "learning_resources": learning_resources,
         "launch_link": launch_link if isinstance(launch_link, TaskLaunchLinkDB) else None,

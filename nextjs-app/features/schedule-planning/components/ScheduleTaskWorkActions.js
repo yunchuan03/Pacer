@@ -1,28 +1,53 @@
 'use client';
 
+import { useState } from 'react';
+import { FiCheck } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
-import { getResolvedSourceType, isInProgressEvent } from '../utils/scheduleEventUtils';
+import { triggerHaptic } from '@/services/nativeBridge';
+import { isTaskEvent, isSubtaskEvent } from '../utils/scheduleEventUtils';
 
-export const canFinishTaskWork = (event) =>
-  ['task', 'subtask'].includes(getResolvedSourceType(event)) &&
-  (isInProgressEvent(event) || (event.status === 'pending' && Boolean(event.actual_start_time)));
-
-export default function ScheduleTaskWorkActions({ event, disabled, mobile, onPause, onFinishSegment, onStatusToggle, onContinue }) {
-  const className = mobile ? 'min-h-12' : undefined;
-  const complete = () => onStatusToggle(event, { complete: true });
-  if (event.work_log?.completion === 'segment') {
-    return onContinue ? (
-      <Button type="button" variant="secondary" size="sm" className={className} disabled={disabled} onClick={() => onContinue(event)}>续排下一段</Button>
-    ) : null;
-  }
-  if (!canFinishTaskWork(event) || !onFinishSegment) return null;
+export default function ScheduleTaskWorkActions({ event, block, disabled, focus = false, onStatusToggle }) {
+  const [editing, setEditing] = useState(false);
+  const [minutes, setMinutes] = useState('');
+  const linked = block || (event?.source_id && (isTaskEvent(event) || isSubtaskEvent(event)));
+  const act = async (action, remaining) => {
+    const saved = await onStatusToggle(event, { block, action, minutes: remaining });
+    if (saved !== false) {
+      setEditing(false);
+      if (focus && action === 'complete') void triggerHaptic('success');
+    }
+  };
+  if (editing) return (
+    <form className="max-w-full space-y-2 text-center" onSubmit={(e) => {
+      e.preventDefault();
+      void act('remaining', Number(minutes));
+    }}>
+      <p className="text-sm font-medium text-ink">这项任务还需要多久？</p>
+      <div className="flex flex-wrap justify-center gap-2">
+        {[15, 30, 60].map((value) => (
+          <Button type="button" key={value} variant="secondary" className="min-h-11 px-3" disabled={disabled}
+            onClick={() => act('remaining', value)}>{value} 分钟</Button>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center justify-center gap-1">
+        <input aria-label="剩余分钟数" className="min-h-11 w-24 rounded-md border border-rule bg-paper px-2 text-base"
+          type="number" required inputMode="numeric" min="1" max="600000" step="1" placeholder="分钟数"
+          value={minutes} onChange={(e) => setMinutes(e.target.value)} />
+        <Button type="submit" className="min-h-11 px-3" disabled={disabled || !minutes}>确定</Button>
+        <Button type="button" variant="ghost" className="min-h-11 px-2" disabled={disabled} onClick={() => setEditing(false)}>取消</Button>
+      </div>
+    </form>
+  );
   return (
-    <div className="flex flex-wrap gap-2">
-      {isInProgressEvent(event) ? (
-        onPause ? <Button type="button" variant="secondary" size="sm" className={className} disabled={disabled} onClick={() => onPause(event)}>暂停</Button> : null
-      ) : <Button type="button" variant="secondary" size="sm" className={className} disabled={disabled} onClick={() => onStatusToggle(event)}>恢复计时</Button>}
-      <Button type="button" variant="primary" size="sm" className={className} disabled={disabled} onClick={() => onFinishSegment(event)}>结束本段</Button>
-      <Button type="button" variant="secondary" size="sm" className={className} disabled={disabled} onClick={complete}>完成任务</Button>
+    <div className={focus ? 'flex flex-col items-center gap-1' : 'flex flex-wrap items-center gap-1'}>
+      <Button type="button" disabled={disabled} className={focus ? 'min-h-12 min-w-40 rounded-full px-8 text-base' : 'min-h-11 px-3'}
+        onClick={() => act('complete')}><FiCheck aria-hidden="true" />完成</Button>
+      <div className="flex items-center gap-1">
+        <Button type="button" variant="ghost" className="min-h-11 px-2.5 text-sm text-ink-body" disabled={disabled}
+          onClick={() => act('defer')}>稍后处理</Button>
+        {linked ? <Button type="button" variant="ghost" className="min-h-11 px-2.5 text-sm text-ink-body"
+          disabled={disabled} onClick={() => setEditing(true)}>没做完</Button> : null}
+      </div>
     </div>
   );
 }

@@ -2,15 +2,17 @@ import hashlib
 from datetime import datetime
 from typing import Any, List, Optional
 
-from sqlalchemy import func, or_
-from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy import Text, cast, func, literal_column, or_, select
+from sqlalchemy.dialects.postgresql import aggregate_order_by, insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from app.db.models.inspiration_db import InspirationFragmentDB
-from app.db.models.projectdb import ProjectDB, TaskDB
-from app.db.models.scheduledb import EventDB
-from app.db.models.workspace_sync_db import WorkspaceSyncStateDB
+from app.db.models import (
+    AIConfigDB, AIPromptConfigDB, EventDB, HabitDB, InspirationFragmentDB,
+    ProjectDB, ProjectPhaseDB, SubtaskDB, TaskDB, TaskDependencyDB,
+    UserPersonaDB, UserPreferencesDB, UserPreferencesV2DB, WorkspaceSyncStateDB,
+)
+from app.db.models.projectdb import TaskLaunchLinkDB
 from app.models.workspace_sync import (
     SyncSummaryResponse,
     WorkspaceStateItem,
@@ -131,54 +133,52 @@ class WorkspaceSyncService:
         return int(deleted or 0)
 
     def get_sync_summary(self, user_id: int) -> SyncSummaryResponse:
-        proj_count, proj_updated = (
-            self.db.query(func.count(ProjectDB.id), func.max(ProjectDB.updated_at))
-            .filter(ProjectDB.user_id == user_id)
-            .first()
-            or (0, None)
-        )
-        task_count, task_updated = (
-            self.db.query(func.count(TaskDB.id), func.max(TaskDB.updated_at))
-            .join(ProjectDB, TaskDB.project_id == ProjectDB.id)
-            .filter(ProjectDB.user_id == user_id)
-            .first()
-            or (0, None)
-        )
-        event_count, event_updated = (
-            self.db.query(func.count(EventDB.id), func.max(EventDB.updated_at))
-            .filter(EventDB.user_id == user_id)
-            .first()
-            or (0, None)
-        )
-        state_count, state_updated = (
-            self.db.query(
-                func.count(WorkspaceSyncStateDB.id),
-                func.max(WorkspaceSyncStateDB.updated_at),
+        # A phone RPC and FastAPI can write different wall-clock times. MAX(updated_at)
+        # alone misses edits to older rows and changes to tables without timestamps.
+        projects = select(ProjectDB.id).where(ProjectDB.user_id == user_id)
+        tasks = select(TaskDB.id).where(TaskDB.project_id.in_(projects))
+        scopes = {
+            model: model.user_id == user_id for model in (
+                ProjectDB, EventDB, WorkspaceSyncStateDB, InspirationFragmentDB, HabitDB,
+                UserPreferencesDB, UserPreferencesV2DB, UserPersonaDB, AIPromptConfigDB,
             )
-            .filter(WorkspaceSyncStateDB.user_id == user_id)
-            .first()
-            or (0, None)
-        )
+        }
+        if self.db.get_bind(mapper=AIConfigDB) is self.db.get_bind():
+            scopes[AIConfigDB] = AIConfigDB.user_id == user_id
+        scopes.update({
+            ProjectPhaseDB: ProjectPhaseDB.project_id.in_(projects),
+            TaskDB: TaskDB.project_id.in_(projects),
+            SubtaskDB: SubtaskDB.task_id.in_(tasks),
+            TaskLaunchLinkDB: TaskLaunchLinkDB.task_id.in_(tasks),
+            TaskDependencyDB: TaskDependencyDB.id.in_(tasks),
+        })
 
-        fragment_count, fragment_updated = (
-            self.db.query(func.count(InspirationFragmentDB.id), func.max(InspirationFragmentDB.updated_at))
-            .filter(InspirationFragmentDB.user_id == user_id)
-            .first()
-            or (0, None)
-        )
+        def signature(model, scope):
+            table = model.__table__
+            keys = list(table.primary_key)
+            if self.db.get_bind().dialect.name == "postgresql":
+                # xmin changes on every committed row replacement, including direct RPC
+                # writes. Keep the aggregate in PostgreSQL and return only the digest.
+                version = func.json_build_array(*keys, literal_column("xmin::text"))
+                ordered = func.json_agg(aggregate_order_by(version, *keys))
+                return select(func.md5(cast(ordered, Text))).where(scope).scalar_subquery()
 
-        def _fmt(dt: Optional[datetime]) -> str:
-            return dt.isoformat() if dt else ""
-
-        fingerprint = "|".join(
-            [
-                f"p:{proj_count}:{_fmt(proj_updated)}",
-                f"t:{task_count}:{_fmt(task_updated)}",
-                f"e:{event_count}:{_fmt(event_updated)}",
-                f"s:{state_count}:{_fmt(state_updated)}",
-                f"i:{fragment_count}:{_fmt(fragment_updated)}",
+            # SQLite uses second-resolution server timestamps for preferences.
+            fields = list(table.columns) if "updated_at" not in table.c or model is UserPreferencesV2DB else [
+                *keys, table.c.updated_at,
             ]
-        )
+            rows = select(func.json_array(*fields).label("v")).where(scope).order_by(*keys).subquery()
+            return select(func.group_concat(rows.c.v)).scalar_subquery()
+
+        # Read all fingerprints and the four public timestamps in one round trip.
+        timestamps = [
+            select(func.max(model.updated_at)).where(scopes[model]).scalar_subquery()
+            for model in (ProjectDB, TaskDB, EventDB, WorkspaceSyncStateDB)
+        ]
+        proj_updated, task_updated, event_updated, state_updated, *parts = self.db.execute(
+            select(*timestamps, *(signature(model, scope) for model, scope in scopes.items()))
+        ).one()
+        fingerprint = repr(parts)
         revision = hashlib.sha1(fingerprint.encode("utf-8")).hexdigest()[:16]
 
         return SyncSummaryResponse(

@@ -3,25 +3,19 @@
 import Link from 'next/link';
 import InlineNotice from '@/components/ui/InlineNotice';
 
-export default function ScheduleSummaryCards({ events, schedulingSummary, mobile = false }) {
+export default function ScheduleSummaryCards({ schedulingSummary, mobile = false }) {
   const skipped = schedulingSummary?.unscheduled || [];
+  const scheduled = (schedulingSummary?.scheduled_count || 0) + (schedulingSummary?.habit_count || 0);
 
   return (
     <div className="space-y-2 text-sm text-ink-body">
-      {events ? (
-        <p className="flex flex-wrap gap-x-4 gap-y-1 border-y border-rule py-2.5 text-xs">
-          <span>{events.totalCount} 项安排</span>
-          <span>{events.taskCount} 项项目任务</span>
-          <span>{events.completedCount} 项已完成</span>
-        </p>
-      ) : null}
       {schedulingSummary?.forced_workday ? (
         <InlineNotice tone="warning">已按休息日继续安排工作日程。</InlineNotice>
       ) : null}
       {schedulingSummary ? (
         <div className="rounded-lg border border-rule bg-paper-muted/50 px-3 py-2.5">
           <p className="text-xs font-medium text-ink">
-            本次安排 {schedulingSummary.scheduled_count ?? 0} 项
+            {scheduled ? `本次安排 ${scheduled} 项` : skipped.length ? '没有新增安排' : '没有新的可排任务'}
           </p>
           {schedulingSummary.focus_project_name ? (
             <p className="mt-1 break-words text-xs">

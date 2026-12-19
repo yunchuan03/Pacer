@@ -91,6 +91,41 @@ def test_user_can_capture_and_assistant_can_query_then_organize(workspace):
     assert client.get("/sync/summary").json()["revision"] != initial_revision
 
 
+def test_edit_and_delete_fragment_check_owner_version_and_sync_revision(workspace):
+    client, _ = workspace
+    note = client.post("/inspirations", json={"content": "原文"}).json()
+    route = f"/inspirations/{note['id']}"
+    organized = client.patch(route, json={"summary": "摘要", "tags": ["阅读"]}).json()
+    stamp = {"expected_updated_at": organized["updated_at"]}
+    other = {"X-User-Id": "2"}
+    assert client.patch(route, params=stamp, headers=other, json={"content": "越权"}).status_code == 404
+    assert client.delete(route, params=stamp, headers=other).status_code == 404
+    for invalid in ({}, {"content": None}, {"content": "  "}, {"content": "x" * 4001},
+                    {"user_id": 2}, {"summary": ""}, {"tags": ["x"] * 9}):
+        assert client.patch(route, json=invalid).status_code == 422
+
+    revision = client.get("/sync/summary").json()["revision"]
+    edited = client.patch(route, params=stamp, json={"content": "  新想法\n第二行  "}).json()
+    assert edited["content"] == "新想法\n第二行"
+    assert edited["summary"] == "摘要" and edited["tags"] == ["阅读"]
+    assert edited["created_at"] == note["created_at"]
+    assert edited["updated_at"] != organized["updated_at"]
+    assert client.get("/sync/summary").json()["revision"] != revision
+    assert client.patch(route, params=stamp, json={"content": "旧设备覆盖"}).status_code == 409
+    assert client.delete(route, params=stamp).status_code == 409
+    assert client.get("/inspirations?status=organized&query=新想法").json()["items"] == [edited]
+
+    revised = client.patch(route, json={"content": "记录", "summary": "新摘要", "tags": ["a", "a", "b"]}).json()
+    assert revised["summary"] == "新摘要" and revised["tags"] == ["a", "b"]
+    revision = client.get("/sync/summary").json()["revision"]
+    deleted = client.delete(route, params={"expected_updated_at": revised["updated_at"]})
+    assert deleted.status_code == 204 and not deleted.content
+    assert client.get("/sync/summary").json()["revision"] != revision
+    assert client.get("/inspirations?status=all").json()["items"] == []
+    assert client.patch(route, json={"content": "过期编辑"}).status_code == 404
+    assert client.delete(route).status_code == 404
+
+
 def test_retrying_an_offline_capture_reuses_its_already_saved_fragment(workspace):
     client, _ = workspace
     headers = {"Idempotency-Key": "d5e31447-18ff-435e-a0f6-1cd75384169a"}

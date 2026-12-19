@@ -269,6 +269,50 @@ describe('usePiAgent 清理已完成对话', () => {
     expect(result.current.profileState).toMatchObject({ summary: '跨端同步灵感' });
   });
 
+  it('只清聊天会丢弃旧会话和摘要，保留候选项并在重新挂载后可继续管理', async () => {
+    const key = aiDraftKeys.conversation('idea-triage', 1);
+    const items = {
+      candidateProjects: [{ id: 'p1', title: '写博客' }],
+      looseTodos: [{ id: 't1', title: '报销' }],
+      scheduledTodoKeys: ['t1'],
+    };
+    writeAiJson(key, {
+      sessionId: 'old-session',
+      messages: [{ id: 'a1', role: 'assistant', content: '旧对话' }],
+      profileState: { ...items, summary: '旧摘要', turnCount: 3 },
+      savedAt: 1000,
+    });
+    const mount = () => renderHook(() => usePiAgent({
+      profileId: 'idea-triage',
+      userId: 1,
+      initialProfileState: { summary: '', turnCount: 0, candidateProjects: [], looseTodos: [] },
+      persistConversation: true,
+      clearOnProjectCreated: false,
+    }));
+    const first = mount();
+    await waitFor(() => expect(first.result.current.sessionId).toBe('old-session'));
+    await act(async () => first.result.current.resetSession({ keepTriageItems: true }));
+    const cleared = {
+      sessionId: null,
+      messages: [],
+      profileState: { ...items, summary: '', turnCount: 0 },
+    };
+    expect(first.result.current).toMatchObject(cleared);
+    expect(readAiJson(key)).toMatchObject(cleared);
+    const put = global.fetch.mock.calls.find(([, opts]) => opts?.method === 'PUT');
+    expect(JSON.parse(put[1].body).payload).toMatchObject(cleared);
+    expect(global.fetch).toHaveBeenCalledWith(
+      '/api/pi/sessions/old-session', expect.objectContaining({ method: 'DELETE' })
+    );
+    first.unmount();
+
+    const second = mount();
+    await waitFor(() => expect(second.result.current).toMatchObject(cleared));
+    act(() => { second.result.current.updateProfileState({ candidateProjects: [] }); });
+    expect(readAiJson(key).profileState.candidateProjects).toEqual([]);
+    expect(readAiJson(key).messages).toEqual([]);
+  });
+
   it('一端清空对话会写入云端清空墓碑，另一端拉取到墓碑后同步清空内存与本地缓存', async () => {
     const key = aiDraftKeys.conversation('idea-triage', 1);
     const initialSavedAt = 1700000001000;

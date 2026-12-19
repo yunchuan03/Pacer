@@ -1,19 +1,93 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { FiEdit2, FiTrash2 } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { InlineNotice } from '@/components/ui/InlineNotice';
+import SwipeActionRow from '@/features/mobile/components/SwipeActionRow';
 import useForegroundSync from '@/hooks/useForegroundSync';
 import { getInspirationFragments } from '@/services/inspirationService';
+import InspirationRecordDialog from './InspirationRecordDialog';
 
+const pageSize = 10;
 const filters = [
   { id: 'inbox', label: '待整理' },
   { id: 'organized', label: '已整理' },
   { id: 'all', label: '全部' },
 ];
 
-export default function InspirationRecords({ captureVersion }) {
+function InspirationCard({ item, swipeActions, isOpen, onOpenChange, onAction }) {
+  const content = (
+    <>
+      {item.summary ? <p className="break-words text-sm font-semibold text-ink">{item.summary}</p> : null}
+      <p className="whitespace-pre-wrap break-words text-sm leading-6 text-ink-body">{item.content}</p>
+      {item.tags?.length ? (
+        <ul aria-label="标签" className="flex flex-wrap gap-1.5">
+          {item.tags.map((tag) => (
+            <li key={tag} className="max-w-full break-words rounded-md bg-paper-muted px-2 py-1 text-xs">{tag}</li>
+          ))}
+        </ul>
+      ) : null}
+    </>
+  );
+  const edit = () => onAction({ item, deleting: false });
+  const remove = () => onAction({ item, deleting: true });
+
+  if (swipeActions) {
+    const title = (item.summary || item.content).slice(0, 30);
+    return (
+      <li>
+        <button type="button" className="sr-only focus:not-sr-only focus:p-2" aria-expanded={isOpen}
+          onClick={() => onOpenChange(!isOpen)}>
+          灵感「{title}」的操作
+        </button>
+        <SwipeActionRow
+          className="rounded-xl"
+          isOpen={isOpen}
+          onOpenChange={onOpenChange}
+          actions={[
+            {
+              key: 'edit',
+              label: '编辑',
+              ariaLabel: `编辑灵感「${title}」`,
+              icon: <FiEdit2 className="h-4 w-4" />,
+              onClick: edit,
+            },
+            {
+              key: 'delete',
+              label: '删除',
+              ariaLabel: `删除灵感「${title}」`,
+              tone: 'danger',
+              icon: <FiTrash2 className="h-4 w-4" />,
+              onClick: remove,
+            },
+          ]}
+        >
+          <div className="min-h-[60px] space-y-2 rounded-xl border border-rule bg-paper-muted/30 px-3.5 py-4">
+            {content}
+          </div>
+        </SwipeActionRow>
+      </li>
+    );
+  }
+
+  return (
+    <li className="space-y-2 rounded-lg border border-rule bg-paper-muted/30 p-3.5">
+      {content}
+      <div className="-mb-1.5 flex justify-end gap-1">
+        <Button type="button" variant="ghost" size="sm" className="min-h-11 px-2 text-ink-muted" onClick={edit}>
+          <FiEdit2 aria-hidden="true" />编辑
+        </Button>
+        <Button type="button" variant="ghost" size="sm" className="min-h-11 px-2 text-seal hover:bg-seal-soft hover:text-seal" onClick={remove}>
+          <FiTrash2 aria-hidden="true" />删除
+        </Button>
+      </div>
+    </li>
+  );
+}
+
+export default function InspirationRecords({ captureVersion, swipeActions = false }) {
   const [status, setStatus] = useState('inbox');
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
@@ -21,6 +95,9 @@ export default function InspirationRecords({ captureVersion }) {
   const [nextOffset, setNextOffset] = useState(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [dialog, setDialog] = useState(null);
+  const [openSwipeId, setOpenSwipeId] = useState(null);
+  const visibleCount = useRef(pageSize);
   const requestId = useRef(0);
   const lastCaptureVersion = useRef(captureVersion);
   const currentList = useRef({ status, query });
@@ -30,23 +107,38 @@ export default function InspirationRecords({ captureVersion }) {
     const id = ++requestId.current;
     if (!quiet) setLoading(true);
     setLoadError('');
-    const { data, error } = await getInspirationFragments({ ...currentList.current, offset });
-    if (id !== requestId.current) return false;
+    // Refresh the loaded pages together so a deletion cannot skip a row at a page boundary.
+    const target = offset ? pageSize : visibleCount.current;
+    const rows = [];
+    let cursor = offset;
+    do {
+      const { data, error } = await getInspirationFragments({
+        ...currentList.current, offset: cursor, limit: Math.min(20, target - rows.length),
+      });
+      if (id !== requestId.current) return false;
+      if (error || !data) {
+        setLoading(false);
+        setLoadError(typeof error === 'string' ? error : '加载失败，请重试。');
+        return false;
+      }
+      rows.push(...data.items);
+      cursor = data.items.length && data.next_offset > cursor ? data.next_offset : null;
+    } while (cursor != null && rows.length < target);
+    visibleCount.current = Math.max(pageSize, offset + rows.length);
     setLoading(false);
-    if (error || !data) {
-      setLoadError(typeof error === 'string' ? error : '加载失败，请重试。');
-      return false;
+    if (!offset && swipeActions) {
+      setOpenSwipeId((openId) => rows.some((row) => row.id === openId) ? openId : null);
     }
     setItems((previous) => {
-      if (!offset) return data.items;
-      const seen = new Set(previous.map((item) => item.id));
-      return [...previous, ...data.items.filter((item) => !seen.has(item.id))];
+      const merged = offset ? [...previous, ...rows] : rows;
+      return [...new Map(merged.map((item) => [item.id, item])).values()];
     });
-    setNextOffset(data.next_offset);
+    setNextOffset(cursor);
     return true;
-  }, []);
+  }, [swipeActions]);
 
   useEffect(() => {
+    setOpenSwipeId(null);
     if (lastCaptureVersion.current !== captureVersion) {
       lastCaptureVersion.current = captureVersion;
       setSearch('');
@@ -56,6 +148,7 @@ export default function InspirationRecords({ captureVersion }) {
         return;
       }
     }
+    visibleCount.current = pageSize;
     setItems([]);
     setNextOffset(null);
     void load();
@@ -68,12 +161,26 @@ export default function InspirationRecords({ captureVersion }) {
     setQuery(search.trim());
   }
 
+  function finishChange(updated) {
+    const id = dialog.item.id;
+    setDialog(null);
+    setItems((previous) => previous.flatMap((row) => {
+      if (row.id !== id) return [row];
+      return updated ? [updated] : [];
+    }));
+    if (!updated) setNextOffset((offset) => offset == null ? null : offset - 1);
+    void load(0, { quiet: true });
+  }
+
   return (
     <section aria-labelledby="inspiration-records-heading" className="space-y-4 text-ink">
-      <header className="border-b border-rule pb-4">
+      <header className="flex flex-wrap items-center justify-between gap-1 border-b border-rule pb-4">
         <h2 id="inspiration-records-heading" className="font-display text-xl font-semibold tracking-tight">
           已记录的灵感
         </h2>
+        {swipeActions && items.length > 0 ? (
+          <span className="text-xs text-ink-muted">左滑可编辑或删除</span>
+        ) : null}
       </header>
 
       <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-rule bg-paper-muted/50 p-1"
@@ -120,22 +227,26 @@ export default function InspirationRecords({ captureVersion }) {
       {items.length > 0 ? (
         <ul className="space-y-2">
           {items.map((item) => (
-            <li key={item.id} className="space-y-2 rounded-lg border border-rule bg-paper-muted/30 p-3.5">
-              {item.summary ? <p className="break-words text-sm font-semibold text-ink">{item.summary}</p> : null}
-              <p className="whitespace-pre-wrap break-words text-sm leading-6 text-ink-body">{item.content}</p>
-              {item.tags?.length ? (
-                <ul aria-label="标签" className="flex flex-wrap gap-1.5">
-                  {item.tags.map((tag) => (
-                    <li key={tag} className="max-w-full break-words rounded-md bg-paper-muted px-2 py-1 text-xs">{tag}</li>
-                  ))}
-                </ul>
-              ) : null}
-            </li>
+            <InspirationCard
+              key={item.id}
+              item={item}
+              swipeActions={swipeActions}
+              isOpen={openSwipeId === item.id}
+              onOpenChange={(open) => setOpenSwipeId(open ? item.id : null)}
+              onAction={setDialog}
+            />
           ))}
         </ul>
       ) : null}
       {nextOffset !== null ? (
         <Button type="button" variant="secondary" disabled={loading} onClick={() => void load(nextOffset)}>加载更多</Button>
+      ) : null}
+      {dialog ? (
+        <InspirationRecordDialog
+          {...dialog}
+          onCancel={() => { setDialog(null); void load(0, { quiet: true }); }}
+          onSaved={finishChange}
+        />
       ) : null}
     </section>
   );

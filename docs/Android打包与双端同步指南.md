@@ -38,13 +38,13 @@ Android App（Capacitor 壳）                 桌面端浏览器
 
 | 数据类型 | 同步方式 | 说明 |
 | --- | --- | --- |
-| 项目 / 阶段 / 任务 / 子任务 / 日程 / 计时 / 习惯 / 偏好 / AI 配置 / 长期画像 | 服务端直写 + 切前台指纹同步 | 切回 App 前台或恢复网络时自动比对 `GET /sync/summary` 的 `revision`，有变更即静默刷新 |
+| 项目 / 阶段 / 任务 / 子任务 / 日程 / 剩余工作量 / 习惯 / 偏好 / AI 配置 / 长期画像 | 服务端直写 + 切前台指纹同步 | 切回 App 前台或恢复网络时自动比对 `GET /sync/summary` 的 `revision`，有变更即静默刷新 |
 | AI 灵感梳理与需求澄清对话、未发送草稿、待立项表单 | 本地即时缓存 + 云端防抖同步 | 落库 `workspace_sync_states`，按时间戳 Last-Write-Wins 防弱网乱序覆盖；手机聊一半、电脑接着聊；立项完成后双端同步清理 |
 
 ### 手机同步配置
 
 1. 让桌面端 FastAPI 使用同一个 Supabase PostgreSQL 数据库。新库先启动桌面后端一次，创建工作区表和默认用户。已有 SQLite 数据需要先迁移到该项目。
-2. 用表所有者在 Supabase SQL Editor 执行 [手机同步迁移](../supabase/migrations/20261202000000_device_workspace.sql)。在项目设置中启用 Data API，并把 `pacer_sync` 加入 Exposed schemas。同步只需要暴露这一专用 schema。
+2. 按时间顺序执行[手机同步接口](../supabase/migrations/20261202000000_device_workspace.sql)、[历史工时](../supabase/migrations/20261203000000_event_work_log.sql)、[删除冲突保护](../supabase/migrations/20261217000000_protect_device_deletes.sql)和[任务剩余量与推迟时间](../supabase/migrations/20261219000000_task_planning_progress.sql)。已关联目标项目的 Supabase CLI 也可以用 `supabase db push` 一次应用待执行的迁移。旧版同步接口无法保存剩余分钟数和推迟时间，手机会保留本地改动并提示更新。选择的路线或手动微调的任务时长只在当前设备当天生效，固定后的日程参与同步。在项目设置中启用 Data API，步调专用项目只需在 Exposed schemas 中填写 `pacer_sync`。保留 `pacer_sync_private` 为私有 schema。
 3. 在 Supabase 的 Authentication → Users 创建一个可用邮箱和密码登录的账号。使用 SQL Editor 将它关联到现有步调用户。下面示例使用默认工作区 `default_user`，请替换邮箱和用户名：
 
    ```sql
@@ -55,7 +55,16 @@ Android App（Capacitor 壳）                 桌面端浏览器
    where lower(a.email) = lower('your-email@example.com') and p.username = 'default_user';
    ```
 
-4. 在手机打开「设置 → 同步与备份」，填 Supabase Connect 面板的 Project URL、Publishable Key 和刚创建的账号邮箱及密码，选择「登录并连接」。确认状态显示「跨端已同步」。公开密钥也可使用旧版 `anon` key。数据库连接串、数据库密码和服务端密钥保留在服务端。
+4. 若手机已有数据，先在「设置 → 同步与备份」导出 JSON 备份。填入 Supabase Project URL、Publishable Key 和刚创建的应用账号邮箱及密码，选择「登录并连接」。确认状态显示「跨端已同步」。手动填写公开密钥时也可使用旧版 `anon` key。数据库连接串、数据库密码和服务端密钥只保留在服务端。
+
+自用 APK 可在 `nextjs-app/mobile-app/.env.local` 填写以下两项，重新打包后登录页会预填地址与公开密钥。发布通用 APK 前移除这两项并重新构建。不要在此文件填写邮箱、登录密码、服务端密钥或 Web 访问口令。
+
+```env
+PACER_SUPABASE_URL=https://your-project-ref.supabase.co
+PACER_SUPABASE_PUBLISHABLE_KEY=sb_publishable_your_public_key
+```
+
+联网后手机保存时自动推送，前台每 30 秒检查云端，也可点「立即同步」。Web 工作台在前台每 8 秒检查变更。出现「有修改待确认」时，先检查子任务、任务和阶段，再处理项目。若另一端新增了子项，先采用云端版本并确认新增内容，再决定是否重新删除整个项目。
 
 已有旧版后端绑定可以继续同步。解除旧绑定后可选择连接 Supabase。本机记录会保留，首次连接会和目标工作区核对现有记录，冲突由用户选择保留本机还是云端。Supabase 绑定用于工作区数据。项目阶段的服务端 AI 和 APK 发布使用各自的服务。
 
@@ -118,5 +127,5 @@ Pacer 的离线安装包读取 `main` 分支上的 [android-update.json](../andr
 - **纸面状态栏**：启动自动设置浅色纸面底 `#FCFBF8` + 深色状态栏图标；
 - **原生后台恢复同步**：监听 Capacitor `appStateChange`，从后台切回 App 立即触发 `useForegroundSync` 比对云端 `revision`；
 - **Android 物理/手势返回键**：弹窗打开时先关弹窗，二级页执行返回，根页安全退出；
-- **触觉反馈（Haptics）**：专注打卡、速记提交与任务勾选均提供细腻震动反馈；
+- **触觉反馈（Haptics）**：完成当前事项、提交速记或勾选任务时提供振动反馈。
 - **本地提醒接口**：已预置 `scheduleLocalReminder` / `cancelLocalReminder` 封装（基于 `@capacitor/local-notifications`）。

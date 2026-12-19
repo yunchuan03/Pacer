@@ -8,7 +8,7 @@ from sqlalchemy.schema import CreateIndex
 from app.config import settings
 from app.db.models import AIConfigDB, Base, UserDB
 from app.db.models.projectdb import task_progress_index
-from app.db.session import SessionLocal, engine
+from app.db.session import SessionLocal, engine, local_ai_engine
 from app.services.llm_client_factory import normalize_openai_base_url
 
 DEFAULT_LOCAL_USER_ID = 1
@@ -135,22 +135,49 @@ def ensure_default_ai_config(
 
 def initialize_database() -> None:
     """应用启动自举：建表、迁移旧枚举值并初始化默认单用户与默认 AI 配置。"""
+    if local_ai_engine is not None:
+        Base.metadata.create_all(local_ai_engine, tables=[UserDB.__table__, AIConfigDB.__table__])
+        with Session(local_ai_engine) as local:
+            ensure_default_user(local)
     with engine.begin() as connection:
-        Base.metadata.create_all(bind=connection)
         if connection.dialect.name == "postgresql":
-            connection.exec_driver_sql("ALTER TABLE events ADD COLUMN IF NOT EXISTS work_log JSON")
-        elif "work_log" not in {column["name"] for column in inspect(connection).get_columns("events")}:
-            connection.exec_driver_sql("ALTER TABLE events ADD COLUMN work_log JSON")
-        connection.execute(CreateIndex(task_progress_index, if_not_exists=True))
-        if connection.dialect.name == "postgresql":
-            # AItask connects as the table owner. Supabase Data API roles need no row access.
+            # Avoid a network round trip and a table lock per model on every cloud startup.
+            connection.execute(text("SELECT pg_advisory_xact_lock(21232001, 0)"))
+            existing = dict(connection.execute(text(
+                "SELECT tablename, rowsecurity FROM pg_tables WHERE schemaname = current_schema()"
+            )).all())
+            tables = Base.metadata.sorted_tables
+            missing = [table for table in tables if table.name not in existing]
+            if missing:
+                Base.metadata.create_all(bind=connection, tables=missing, checkfirst=False)
+            if "events" in existing:
+                connection.exec_driver_sql("ALTER TABLE events ADD COLUMN IF NOT EXISTS work_log JSON")
+            for table in ("tasks", "subtasks"):
+                if table in existing:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS remaining_minutes INTEGER, "
+                        "ADD COLUMN IF NOT EXISTS defer_until TIMESTAMP"
+                    )
             format_table = connection.dialect.identifier_preparer.format_table
-            for table in Base.metadata.sorted_tables:
-                connection.exec_driver_sql(f"ALTER TABLE {format_table(table)} ENABLE ROW LEVEL SECURITY")
+            for table in tables:
+                if not existing.get(table.name):
+                    connection.exec_driver_sql(f"ALTER TABLE {format_table(table)} ENABLE ROW LEVEL SECURITY")
+        else:
+            Base.metadata.create_all(bind=connection)
+            if "work_log" not in {column["name"] for column in inspect(connection).get_columns("events")}:
+                connection.exec_driver_sql("ALTER TABLE events ADD COLUMN work_log JSON")
+            for table in ("tasks", "subtasks"):
+                columns = {column["name"] for column in inspect(connection).get_columns(table)}
+                if "remaining_minutes" not in columns:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN remaining_minutes INTEGER")
+                if "defer_until" not in columns:
+                    connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN defer_until DATETIME")
+        connection.execute(CreateIndex(task_progress_index, if_not_exists=True))
     db = SessionLocal()
     try:
         normalize_legacy_enum_values(db)
         user = ensure_default_user(db)
-        ensure_default_ai_config(db, user_id=user.id)
+        if engine.dialect.name == "sqlite" or local_ai_engine is not None or settings.seed_postgres_ai_config:
+            ensure_default_ai_config(db, user_id=user.id)
     finally:
         db.close()

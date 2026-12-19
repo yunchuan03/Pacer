@@ -105,16 +105,17 @@ export const writeAiText = (key, text) => {
 
 export const clearAiText = (key) => {
   if (!key) {
-    return;
+    return false;
   }
   const storage = getStorage();
   if (!storage) {
-    return;
+    return false;
   }
   try {
     storage.removeItem(key);
+    return true;
   } catch {
-    // 忽略
+    return false;
   }
 };
 

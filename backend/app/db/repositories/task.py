@@ -283,7 +283,7 @@ class TaskRepository(BaseRepository[TaskDB, CreateTaskRequest, UpdateTaskRequest
                 return []
         return query.order_by(TaskDB.order).all()
 
-    def get_uncompleted_tasks(self, *, user_id: int) -> List[TaskDB]:
+    def get_uncompleted_tasks(self, *, user_id: int, include_phases: bool = False) -> List[TaskDB]:
         """
         获取用户所有正在进行中的任务。
 
@@ -293,8 +293,10 @@ class TaskRepository(BaseRepository[TaskDB, CreateTaskRequest, UpdateTaskRequest
         Returns:
             List[TaskDB]: 未完成的任务列表。
         """
-        from app.db.models.projectdb import ProjectDB
-        return self.db.query(self.model).options(joinedload(TaskDB.subtasks)).join(
+        projects = joinedload(TaskDB.project)
+        if include_phases:
+            projects = projects.selectinload(ProjectDB.phases)
+        return self.db.query(self.model).options(joinedload(TaskDB.subtasks), projects).join(
             ProjectDB, self.model.project_id == ProjectDB.id
         ).filter(
             ProjectDB.user_id == user_id,

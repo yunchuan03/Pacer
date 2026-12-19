@@ -7,6 +7,14 @@ import {
 } from './deviceSyncProviders';
 
 const syncRequestEvent = 'pathwise:device-sync-now';
+const batchLimit = 250;
+const writeOrder = ['projects', 'phases', 'tasks', 'subtasks', 'habits', 'events', 'inspirations', 'preferences'];
+
+function operationOrder({ table, value }) {
+  const position = writeOrder.indexOf(table);
+  return value === null ? 2 * writeOrder.length - position : position;
+}
+
 let connectingSupabase = false;
 const tableLabels = {
   projects: '项目',
@@ -222,10 +230,13 @@ export function startDeviceSync(connection, onStatus) {
       const { sent, hasConflicts } = await transactWorkspace((db) => {
         const conflicts = new Set(db.conflicts);
         return {
+          // Order the entire outbox before slicing. A linked event must never go
+          // in an earlier batch than its parent, even when restoring a backup.
           sent: Object.entries(db.pending)
             .filter(([key]) => !conflicts.has(key))
-            .slice(0, 250)
-            .map(([, operation]) => operation),
+            .map(([, operation]) => operation)
+            .sort((a, b) => operationOrder(a) - operationOrder(b))
+            .slice(0, batchLimit),
           hasConflicts: conflicts.size > 0,
         };
       });
@@ -238,16 +249,19 @@ export function startDeviceSync(connection, onStatus) {
       if (!hasSynced || sent.length || hasConflicts) onStatus(hasConflicts ? localStatus : '正在同步…');
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]);
       const result = await transport.exchange(sent.map(toSyncOperation), signal);
-      const { changed, status } = await transactWorkspace((db) => {
+      const { changed, status, more } = await transactWorkspace((db) => {
         controller.signal.throwIfAborted();
         const changed = !hasSynced || sent.length > 0 || result.conflicts.length > 0 ||
           !hasSameRemoteVersions(db.versions, result.records);
         if (changed) mergeSyncResponse(db, sent, result);
         const status = db.conflicts.length ? '有修改待确认' : Object.keys(db.pending).length ? '有记录待同步' : '跨端已同步';
-        return { changed, status };
+        const more = sent.length === batchLimit && (result.accepted.length || result.conflicts.length) &&
+          Object.keys(db.pending).some((key) => !db.conflicts.includes(key));
+        return { changed, status, more };
       }, { write: true, trackChanges: false, shouldCommit: (result) => result.changed });
       if (!stopped) {
         hasSynced = true;
+        if (more) queued = true;
         onStatus(status);
         if (changed) window.dispatchEvent(new Event('pathwise:workspace-synced'));
       }

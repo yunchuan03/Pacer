@@ -3,7 +3,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { PanelSection } from '@/components/layout/PanelSection';
-import { getProjectTimeline } from '@/services/planningService';
+import { format } from 'date-fns';
+import { getPlanningInputs } from '@/services/scheduleApi';
+import { readDayChoice } from '@/features/schedule-planning/utils/planningPreference';
+import { finishTime } from '@/features/schedule-planning/utils/taskForecast';
+import { buildRollingPlan } from '@/features/schedule-planning/utils/rollingPlan';
 
 const formatDate = (dateString) => {
   if (!dateString) return '未设置';
@@ -15,6 +19,7 @@ const formatDate = (dateString) => {
 const ProjectTimeline = ({ project }) => {
   const { start_date, end_date, id: projectId } = project;
   const [timelineData, setTimelineData] = useState([]);
+  const [forecast, setForecast] = useState(null);
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -22,23 +27,21 @@ const ProjectTimeline = ({ project }) => {
 
     const loadTimeline = async () => {
       setLoading(true);
-      const { data, error } = await getProjectTimeline(14);
+      const now = new Date();
+      const { data, error } = await getPlanningInputs(format(now, 'yyyy-MM-dd'));
       if (!active) return;
-
-      if (error) {
-        setTimelineData([]);
-        setLoading(false);
-        return;
-      }
-
-      const timeline = Array.isArray(data?.timeline) ? data.timeline : [];
-      setTimelineData(
-        timeline.filter(
-          (item) =>
-            item.primary_project_id === projectId ||
-            item.supporting_project_ids?.includes(projectId)
-        )
-      );
+      const { tasks, route } = readDayChoice(format(now, 'yyyy-MM-dd'));
+      const plan = !error && data?.tasks && data.auto_schedule_enabled !== false
+        ? buildRollingPlan(data, now, now, tasks, route) : null;
+      const current = plan?.projects.find((item) => item.id === projectId);
+      setForecast(current ? { ...current, expected: current.finish ? finishTime(current.finish, now) : null } : null);
+      const hours = (value) => +(value / 60).toFixed(2);
+      setTimelineData(current ? plan.days.slice(0, 14).flatMap((day) => {
+        const allocated = (current.byDate.get(day.key) || 0) + (current.bookedByDate.get(day.key) || 0);
+        return allocated ? [{
+          date: day.key, allocated_hours: hours(allocated), remaining_capacity_hours: hours(day.available - day.planned),
+        }] : [];
+      }) : []);
       setLoading(false);
     };
 
@@ -49,7 +52,7 @@ const ProjectTimeline = ({ project }) => {
     return () => {
       active = false;
     };
-  }, [projectId]);
+  }, [projectId, start_date, end_date, project.completed_tasks, project.total_tasks]);
 
   const startDate = start_date ? new Date(start_date) : null;
   const endDate = end_date ? new Date(end_date) : null;
@@ -96,11 +99,19 @@ const ProjectTimeline = ({ project }) => {
 
         <div className="space-y-2 border-t border-rule pt-3">
           <div className="flex items-center justify-between text-xs tracking-[0.04em] text-ink-muted">
-            <span>未来 14 天焦点</span>
+            <span>未来 14 天安排</span>
             <span className="font-sans tabular-nums">
-              {loading ? '加载中' : `${timelineData.length} 天命中`}
+              {loading ? '加载中' : `${timelineData.length} 天有安排`}
             </span>
           </div>
+          {forecast ? (
+            <p className="text-xs leading-5 text-ink-body">
+              剩余约 {+(forecast.remaining / 60).toFixed(2)} 小时
+              {forecast.expected ? <span> · {forecast.hasOutline ? '已展开任务' : ''}预计{forecast.expected} 完成</span> : null}
+              {forecast.shortfall ? <span className="text-seal"> · 截止前还差 {forecast.shortfall} 分钟</span> : null}
+              {forecast.blocked ? <span> · {forecast.blocked} 分钟等待前置任务</span> : null}
+            </p>
+          ) : null}
           {nextFocusedDays.length > 0 ? (
             <div className="divide-y divide-rule">
               {nextFocusedDays.map((item) => (
@@ -120,7 +131,7 @@ const ProjectTimeline = ({ project }) => {
             </div>
           ) : (
             <p className="text-xs leading-5 text-ink-muted">
-              当前项目暂未进入未来 14 天的主推时间线。
+              未来 14 天暂无安排，可在日程中调整每天的工作量。
             </p>
           )}
         </div>
