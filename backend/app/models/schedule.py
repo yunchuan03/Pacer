@@ -44,13 +44,14 @@ class TaskProgress(BaseModel):
     source_type: Literal["task", "subtask"]
     source_id: int = Field(gt=0)
     event_id: Optional[int] = Field(None, gt=0)
-    action: Literal["complete", "defer", "remaining"]
+    action: Literal["complete", "defer", "remaining", "undo_defer"]
     remaining_minutes: Optional[int] = Field(None, ge=1, le=600000)
     defer_until: Optional[datetime] = None
+    expected_defer_until: Optional[datetime] = None
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
 
-    @field_validator("start_time", "end_time", "defer_until")
+    @field_validator("start_time", "end_time", "defer_until", "expected_defer_until")
     @classmethod
     def calendar_time(cls, value: Optional[datetime]) -> Optional[datetime]:
         return value.replace(tzinfo=None) if value else None
@@ -63,6 +64,11 @@ class TaskProgress(BaseModel):
             raise ValueError("需要指定推迟到的时间")
         if not self.event_id and (not self.start_time or not self.end_time or self.end_time <= self.start_time):
             raise ValueError("需要有效的建议时段")
+        if self.action == "undo_defer" and (
+            self.event_id or not self.expected_defer_until or
+            (self.defer_until and self.defer_until > self.start_time)
+        ):
+            raise ValueError("缺少有效的推迟记录")
         return self
 
 
@@ -74,6 +80,8 @@ class DayPlan(BaseModel):
 
 
 class EventUpdate(BaseModel):
+    expected_start_time: Optional[datetime] = None
+    expected_end_time: Optional[datetime] = None
     title: Optional[str] = None
     description: Optional[str] = None
     start_time: Optional[datetime] = None
@@ -85,7 +93,7 @@ class EventUpdate(BaseModel):
     actual_start_time: Optional[datetime] = None
     actual_end_time: Optional[datetime] = None
 
-    @field_validator("start_time", "end_time")
+    @field_validator("start_time", "end_time", "expected_start_time", "expected_end_time")
     @classmethod
     def calendar_time(cls, value: Optional[datetime]) -> Optional[datetime]:
         return EventBase.calendar_time(value) if value is not None else None

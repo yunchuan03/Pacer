@@ -60,18 +60,26 @@ function makeDay(date, weekly, events, habits, now) {
     }
     busy.push([from, to]);
   }
-  let pendingHabit = false;
+  const upcomingHabits = [];
   for (const habit of habits) {
     if (placedHabits.has(habit.id) || !habit.repeat_days?.includes(weekdays[weekday - 1])) continue;
     const slot = window(habit);
-    if (slot[0] >= +now) pendingHabit = true;
+    if (slot[0] >= +now && slot[1] > slot[0]) upcomingHabits.push({ name: habit.name, start: slot[0], end: slot[1] });
     busy.push(slot);
   }
   const free = freeIntervals(windows, busy)
     .map(([start, end]) => [Math.max(earliest, Math.ceil(start / MINUTE) * MINUTE), end])
     .filter(([start, end]) => minutes(start, end) >= MIN_BLOCK);
   const available = Math.min(Math.max(0, limit - fixed), free.reduce((sum, [start, end]) => sum + minutes(start, end), 0));
-  return { key, date, weekly, preference, rest, pendingHabit, free, openWindows: free.map((range) => [...range]), fixed, available, planned: 0, blocks: [] };
+  // An opt-in short session may be offered on a regular day off. Never count it
+  // as capacity or override an explicit decision to keep this date free.
+  const end = earliest + MIN_BLOCK * MINUTE;
+  const optionalSlot = rest && !weekly?.date_overrides?.[key] && earliest >= +date && end <= tomorrow
+    && !busy.some(([from, to]) => from < end && to > earliest)
+    ? { start: new Date(earliest), end: new Date(end) } : null;
+  upcomingHabits.sort((a, b) => a.start - b.start);
+  return { key, date, weekly, preference, rest, pendingHabit: upcomingHabits.length > 0, upcomingHabits, optionalSlot,
+    free, openWindows: free.map((range) => [...range]), fixed, available, planned: 0, blocks: [] };
 }
 
 function collectProjects(input, work, forecasts) {

@@ -185,7 +185,7 @@ class ScheduleService:
                 "work_log": event.work_log, "started": bool(event.actual_start_time),
             } for event in events if event.status != EventStatus.CANCELED],
             "habits": [{
-                "id": habit.id, "repeat_days": habit.repeat_days,
+                "id": habit.id, "name": habit.name, "repeat_days": habit.repeat_days,
                 "start_time": habit.start_time, "end_time": habit.end_time,
             } for habit in self.habit_repo.get_by_user(user_id=user_id)],
         }
@@ -358,7 +358,11 @@ class ScheduleService:
                 start_time=progress.start_time, end_time=progress.end_time,
             )
             self._validate_task_placement(suggestion)
-            if source.defer_until and progress.start_time < source.defer_until:
+            if progress.action == "undo_defer":
+                if source.defer_until != progress.expected_defer_until:
+                    raise ValueError("推迟时间已变化，保留当前安排。")
+                self._ensure_available(user_id, progress.start_time, progress.end_time)
+            elif source.defer_until and progress.start_time < source.defer_until:
                 raise ValueError("任务已推迟，请刷新后重试。")
             if progress.action == "complete":
                 event = EventDB(**suggestion.model_dump())
@@ -436,6 +440,12 @@ class ScheduleService:
             raise ValueError("event.user_id 与请求用户不一致")
         if event.end_time <= event.start_time:
             raise ValueError("结束时间须晚于开始时间")
+        if event.source_type == SourceType.CUSTOM and (idempotency_key or "").startswith("inspiration:"):
+            self.event_repo.lock_calendar(user_id)
+            existing = self.event_repo.get_created_event(user_id, idempotency_key)
+            if existing:
+                return self._annotate_schedule_events([existing], [], {})[0]
+            self._ensure_available(user_id, event.start_time, event.end_time)
         if event.source_type in (SourceType.TASK, SourceType.SUBTASK) and event.source_id is not None:
             self.event_repo.lock_calendar(user_id)
             if idempotency_key:
@@ -485,6 +495,16 @@ class ScheduleService:
     def get_project_events(self, project_id: int, user_id: int) -> List[EventDB]:
         return self.event_repo.get_by_project(project_id=project_id, user_id=user_id)
 
+    def _ensure_available(self, user_id: int, start: datetime, end: datetime, except_id: Optional[int] = None):
+        events = self.event_repo.get_by_user_and_date_range(user_id=user_id, start_time=start, end_time=end)
+        for event in events:
+            if event.id == except_id or event.status == EventStatus.CANCELED:
+                continue
+            if event.status == EventStatus.COMPLETED and event.source_type in (SourceType.TASK, SourceType.SUBTASK):
+                continue
+            if event.start_time < end and event.end_time > start:
+                raise ValueError("时段已被占用，保留当前安排。")
+
     def update_schedule_event(self, event_id: int, event_update: EventUpdate, user_id: int) -> Optional[EventDB]:
         self.event_repo.lock_calendar(user_id)
         db_event = self.event_repo.get(id=event_id)
@@ -492,11 +512,18 @@ class ScheduleService:
             return None
         original_date = db_event.start_time.date() if db_event.start_time else None
         update_data = event_update.model_dump(exclude_unset=True)
+        expected = (update_data.pop("expected_start_time", None), update_data.pop("expected_end_time", None))
+        guarded = any(expected)
+        if guarded and (expected != (db_event.start_time, db_event.end_time)
+                        or db_event.status not in (EventStatus.PENDING, EventStatus.IN_PROGRESS)):
+            raise ValueError("日程已变化，保留当前安排。")
         if "start_time" in update_data or "end_time" in update_data:
             start = update_data.get("start_time", db_event.start_time)
             end = update_data.get("end_time", db_event.end_time)
             if start is None or end is None or end <= start:
                 raise ValueError("结束时间须晚于开始时间")
+            if guarded:
+                self._ensure_available(user_id, start, end, event_id)
 
         target_status: Optional[EventStatus] = None
         if "status" in update_data and update_data["status"] is not None:

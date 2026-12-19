@@ -27,6 +27,7 @@ import {
 
 export default function ScheduleEventCard({
   event,
+  plan,
   issue,
   focusLabel,
   onReschedule,
@@ -175,7 +176,7 @@ export default function ScheduleEventCard({
           <div className="flex flex-wrap items-center gap-2">
             {completed || canceled ? <StatusBadge tone={completed ? 'moss' : 'neutral'}>{recorded === 'segment' ? '本段已结束' : completed ? '已完成' : '已取消'}</StatusBadge> : null}
             {!completed && !canceled ? (
-              <ScheduleTaskWorkActions event={event} disabled={disabled} onStatusToggle={onStatusToggle} />
+              <ScheduleTaskWorkActions event={event} plan={plan} disabled={disabled} onStatusToggle={onStatusToggle} />
             ) : completed && !recorded ? (
               <Button type="button" size="sm" className="min-h-11" variant="ghost" disabled={disabled}
                 onClick={() => onStatusToggle(event)}>撤销完成</Button>

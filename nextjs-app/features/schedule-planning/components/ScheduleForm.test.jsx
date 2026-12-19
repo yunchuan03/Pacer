@@ -6,6 +6,7 @@ import { ModalProvider, useModal } from '@/context/ModalContext';
 import { apiRequest } from '@/services/http';
 
 import { TASK_DRAG_DATA_TYPE } from '../constants';
+import { readDayChoice, saveDayChoice } from '../utils/planningPreference';
 import ScheduleForm from './ScheduleForm';
 
 let currentMockSearchParams = new URLSearchParams();
@@ -51,10 +52,10 @@ function ModalTestHost() {
   return <div data-testid="modal-host">{modalContent}</div>;
 }
 
-function renderScheduleForm() {
+function renderScheduleForm(mobile = false) {
   return render(
     <ModalProvider>
-      <ScheduleForm />
+      <ScheduleForm mobile={mobile} />
       <ModalTestHost />
     </ModalProvider>
   );
@@ -77,6 +78,310 @@ describe('ScheduleForm', () => {
   afterEach(() => {
     vi.useRealTimers();
     window.localStorage.clear();
+  });
+
+  describe('an empty schedule has a next step', () => {
+    const task = { kind: 'subtask', id: 72, title: '确认封面', project_id: 4, project_name: '春季画册',
+      estimated_hours: 0.5, end_date: '2026-05-04' };
+    const rest = { day_of_week: 5, is_workday: false, max_daily_hours: 0 };
+    const writes = () => apiRequest.mock.calls.filter(([, options]) => (options?.method || 'GET') !== 'GET');
+    function mockWorkspace(input = {}, projects = [], { aiError } = {}) {
+      const snapshot = { tasks: [task], daily_preferences: [], events: [], ...input };
+      apiRequest.mockImplementation(async (url, options) => {
+        if (url === '/schedules/planning') return { data: snapshot };
+        if (url.startsWith('/schedules/daily/')) return { data: snapshot.events.filter(
+          (event) => event.start_time.startsWith(url.split('/').at(-1))) };
+        if (url.startsWith('/projects/?')) return { data: { projects } };
+        if (aiError && url === '/projects/4/phases/32/expand') return { error: aiError };
+        if (url === '/projects/4/status' || url === '/projects/4/phases/32/expand' || url === '/tasks') {
+          snapshot.tasks = [{ ...task, title: JSON.parse(options.body).title || task.title }];
+          return { data: { id: 4 } };
+        }
+        if (url === '/schedules/events') {
+          const event = { id: 54, ...JSON.parse(options.body) };
+          snapshot.events.push(event);
+          return { data: event };
+        }
+        if (url === '/schedules/events/55') {
+          Object.assign(snapshot.events[0], JSON.parse(options.body));
+          return { data: snapshot.events[0] };
+        }
+        return { data: null };
+      });
+    }
+
+    it('previews the requested project without replacing the route until accepted', async () => {
+      currentMockSearchParams.set('project', '5');
+      const old = { kind: 'goal', ids: [4] };
+      saveDayChoice('2026-05-01', { route: old });
+      mockWorkspace({ tasks: [task, { ...task, project_id: 5, project_name: '展览', id: 73, title: '打印展签' }] });
+      renderScheduleForm(true);
+      const route = await screen.findByRole('radio', { checked: true });
+      expect(route).toHaveAccessibleName(/展览/);
+      expect(readDayChoice('2026-05-01').route).toEqual(old);
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(screen.getByRole('button', { name: '按这条走' }));
+      await waitFor(() => expect(readDayChoice('2026-05-01').route.ids).toEqual([5]));
+    });
+
+    it('offers a single project slot in manual mode and only schedules on acceptance', async () => {
+      currentMockSearchParams.set('project', '4');
+      mockWorkspace({ auto_schedule_enabled: false, tasks: [task] });
+      renderScheduleForm();
+      const book = await screen.findByRole('button', { name: /安排 · 今天 09:00–09:30/ });
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(book);
+      await waitFor(() => expect(writes()).toHaveLength(1));
+      expect(JSON.parse(writes()[0][1].body)).toMatchObject({ source_type: 'subtask', source_id: 72 });
+    });
+
+    it('explains a project blocker without substituting an unrelated route', async () => {
+      currentMockSearchParams.set('project', '4');
+      mockWorkspace({ tasks: [{ ...task, blocking_tasks: ['补齐图片'] }] });
+      renderScheduleForm();
+      expect(await screen.findByText('先完成「补齐图片」，再做「确认封面」。')).toBeVisible();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('previews the next free time and moves the same event back on undo', async () => {
+      const event = { id: 55, status: 'pending', title: '取件', source_type: 'custom',
+        start_time: '2026-05-01T09:00:00', end_time: '2026-05-01T09:30:00' };
+      mockWorkspace({ tasks: [], events: [event, { ...event, id: 56, title: '开会',
+        start_time: event.end_time, end_time: '2026-05-01T10:20:00' }] });
+      renderScheduleForm(true);
+      fireEvent.click(await screen.findByRole('button', { name: '推至今天 10:20' }));
+      const undo = await screen.findByRole('button', { name: '撤销推迟' });
+      expect(event.start_time).toBe('2026-05-01T10:20:00');
+      await waitFor(() => expect(undo).toBeEnabled());
+      fireEvent.click(undo);
+      await waitFor(() => expect(event.start_time).toBe('2026-05-01T09:00:00'));
+      expect(writes()).toHaveLength(2);
+    });
+
+    it('requires confirmation when deferring past today and honors cancellation', async () => {
+      const event = { id: 55, status: 'pending', title: '取件', source_type: 'custom',
+        start_time: '2026-05-01T17:30:00', end_time: '2026-05-01T18:00:00' };
+      mockWorkspace({ tasks: [], events: [event] });
+      renderScheduleForm(true);
+      fireEvent.click(await screen.findByRole('button', { name: '推至明天 09:00' }));
+      expect(await screen.findByText('将「取件」移至明天 09:00–09:30？')).toBeVisible();
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(screen.getByRole('button', { name: '取消' }));
+      await waitFor(() => expect(screen.getByRole('button', { name: '推至明天 09:00' })).toBeEnabled());
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('refuses undo when the previous window has been taken', async () => {
+      const event = { id: 55, status: 'pending', title: '取件', source_type: 'custom',
+        start_time: '2026-05-01T09:00:00', end_time: '2026-05-01T09:30:00' };
+      const original = { ...event, id: 57, title: '会议' };
+      const events = [event];
+      mockWorkspace({ tasks: [], events });
+      renderScheduleForm(true);
+      fireEvent.click(await screen.findByRole('button', { name: '推至今天 09:30' }));
+      const undo = await screen.findByRole('button', { name: '撤销推迟' });
+      await waitFor(() => expect(undo).toBeEnabled());
+      events.push(original);
+      fireEvent.click(undo);
+      expect(await screen.findByText(/原时间已被占用/)).toBeVisible();
+      expect(writes()).toHaveLength(1);
+      expect(event.start_time).toBe('2026-05-01T09:30:00');
+    });
+
+    it('suggests a real alternative when a saved destination is exhausted, only switching on acceptance', async () => {
+      const old = { kind: 'goal', ids: [13] };
+      saveDayChoice('2026-05-01', { route: old });
+      mockWorkspace({ tasks: [task, { ...task, project_id: 5, project_name: '展览', id: 73, title: '打印展签' }] });
+      renderScheduleForm(true);
+      const follow = await screen.findByRole('button', { name: '按这条走' });
+      expect(screen.getByText(/第一步 · 确认封面/)).toBeInTheDocument();
+      const original = screen.getByRole('heading', { level: 2 }).textContent;
+      fireEvent.click(screen.getByRole('button', { name: '换一条' }));
+      expect(screen.getByRole('heading', { level: 2 }).textContent).not.toBe(original);
+      expect(readDayChoice('2026-05-01').route).toEqual(old);
+      fireEvent.click(follow);
+      expect(readDayChoice('2026-05-01').route).not.toEqual(old);
+      expect(screen.getByRole('button', { name: '完成' })).toBeEnabled();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('preserves deliberate blank days until the user restores suggestions', async () => {
+      saveDayChoice('2026-05-01', { tasks: [] });
+      mockWorkspace();
+      renderScheduleForm();
+      await screen.findByText('今天已留白');
+      expect(screen.queryByText(task.title)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '恢复推荐' }));
+      await screen.findByRole('heading', { name: task.title });
+      expect(readDayChoice('2026-05-01')).toEqual({});
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('previews the next workday across all views and can place just 15 minutes on a regular day off', async () => {
+      mockWorkspace({ daily_preferences: [rest] });
+      renderScheduleForm(true);
+      await screen.findByText('今天休息 · 明天 09:00–09:30');
+      for (const view of ['全天', '规划', '专注']) {
+        fireEvent.click(screen.getByRole('button', { name: view }));
+        expect(screen.getByRole('heading', { name: task.title })).toBeInTheDocument();
+        expect(screen.queryByText('从任务库添加')).not.toBeInTheDocument();
+        if (view === '规划') {
+          fireEvent.click(screen.getByRole('button', { name: '手动安排' }));
+          expect(screen.getByRole('button', { name: '生成日程' })).toBeEnabled();
+        }
+      }
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(screen.getByRole('button', { name: '今天 09:00 先做 15 分钟' }));
+      await screen.findByRole('button', { name: '完成' });
+      expect(writes()).toHaveLength(1);
+      expect(JSON.parse(writes()[0][1].body)).toMatchObject({
+        source_type: 'subtask', source_id: 72, start_time: '2026-05-01T09:00:00', end_time: '2026-05-01T09:15:00',
+      });
+    });
+
+    it('shows the next actual fixed segment and navigates to the date without booking it again', async () => {
+      mockWorkspace({ daily_preferences: [rest], events: [{ id: 43, title: task.title, source_type: task.kind,
+        source_id: task.id, status: 'pending', start_time: '2026-05-04T14:00:00', end_time: '2026-05-04T14:30:00' }] });
+      renderScheduleForm();
+      await screen.findByText('今天休息 · 5月4日 14:00–14:30');
+      expect(screen.queryByText(/先做 15/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '查看那天的安排' }));
+      await screen.findByRole('button', { name: '查看「确认封面」' });
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('offers a single explicit placement without turning automation on or ignoring a deferral', async () => {
+      mockWorkspace({ auto_schedule_enabled: false, tasks: [{ ...task, defer_until: '2026-05-01T10:30:00' }] });
+      renderScheduleForm();
+      const place = await screen.findByRole('button', { name: '安排在 10:30–11:00' });
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(place);
+      await screen.findByRole('button', { name: '完成' });
+      expect(writes().map(([path]) => path)).toEqual(['/schedules/events']);
+    });
+
+    it('offers a specific replacement for a missed event without opening the all-day list', async () => {
+      mockWorkspace({ tasks: [], events: [{ id: 55, status: 'pending', title: '取件', source_type: 'custom',
+        start_time: '2026-05-01T08:00:00', end_time: '2026-05-01T08:25:00' }] });
+      renderScheduleForm();
+      fireEvent.click(await screen.findByRole('button', { name: '移至 09:00–09:25' }));
+      await screen.findByRole('button', { name: '完成' });
+      expect(writes().map(([url]) => url)).toEqual(['/schedules/events/55']);
+      expect(screen.getByRole('button', { name: '专注' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    it('previews the earliest remaining habit and discloses how many would be added', async () => {
+      mockWorkspace({ tasks: [], habits: [
+        { id: 1, name: '散步', repeat_days: ['Fri'], start_time: '15:00', end_time: '15:30' },
+        { id: 2, name: '读书', repeat_days: ['Fri'], start_time: '09:30', end_time: '09:50' },
+        { id: 3, name: '喝水', repeat_days: ['Fri'], start_time: '08:00', end_time: '08:05' },
+      ] });
+      renderScheduleForm(true);
+      await screen.findByRole('heading', { name: '读书' });
+      expect(screen.getByText('今天的习惯 · 09:30–09:50')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '加入今天的 2 个习惯' })).toBeEnabled();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('continues the last completed project without reviving other projects', async () => {
+      mockWorkspace({ tasks: [], events: [{ id: 19, project_id: 4, title: '试印', status: 'completed',
+        start_time: '2026-05-01T08:00:00', end_time: '2026-05-01T08:30:00' }] }, [
+        { id: 11, name: '另一个项目', status: 'pending', total_tasks: 2, completed_tasks: 1 },
+        { id: 4, name: '画册', status: 'in_progress', total_tasks: 1, completed_tasks: 1,
+          phases: [{ id: 32, title: '交付成品', is_expanded: false }] },
+      ]);
+      renderScheduleForm(true);
+      await screen.findByRole('heading', { name: '交付成品' });
+      expect(screen.queryByText('换个项目')).not.toBeInTheDocument();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('shows the actual prerequisite and links to the right mobile project', async () => {
+      mockWorkspace({ tasks: [{ ...task, blocking_tasks: ['补齐图片'] }] });
+      renderScheduleForm(true);
+      await screen.findByRole('heading', { name: '补齐图片' });
+      expect(screen.getByRole('link', { name: /春季画册/ })).toHaveAttribute('href', '/m/projects/4');
+      expect(writes()).toHaveLength(0);
+    });
+
+    it.each([
+      [{ status: 'pending', total_tasks: 1 }, '开始推进这个项目', '/projects/4/status'],
+      [{ phases: [{ id: 32, title: '终稿', is_expanded: false }] }, '用 AI 拆成任务', '/projects/4/phases/32/expand'],
+    ])('only acts on a project after explicit acceptance (%s)', async (props, label, url) => {
+      mockWorkspace({ tasks: [] }, [{ id: 4, name: '春季画册', status: 'in_progress', total_tasks: 0, completed_tasks: 0, ...props }]);
+      renderScheduleForm();
+      const accept = await screen.findByRole('button', { name: label });
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(accept);
+      await screen.findByRole('heading', { name: task.title });
+      expect(writes().map(([path]) => path)).toEqual([url]);
+    });
+
+    it('attaches a first step to the visible empty project without a second form', async () => {
+      mockWorkspace({ tasks: [] }, [{ id: 4, name: '春季画册', status: 'in_progress', total_tasks: 0, completed_tasks: 0 }]);
+      renderScheduleForm(true);
+      fireEvent.change(await screen.findByLabelText('项目第一步'), { target: { value: '核对出版日期' } });
+      fireEvent.click(screen.getByRole('button', { name: '加入项目' }));
+      await screen.findByRole('heading', { name: '核对出版日期' });
+      expect(JSON.parse(writes()[0][1].body)).toMatchObject({ project_id: 4, title: '核对出版日期' });
+    });
+
+    it('offers a time and inline entry on a genuine empty day, leaving archived projects alone', async () => {
+      mockWorkspace({ tasks: [] }, [{ id: 8, name: '去年的目标', status: 'archived', total_tasks: 7, completed_tasks: 1 }]);
+      renderScheduleForm();
+      await screen.findByText('09:00–09:30 有空');
+      expect(screen.queryByText('去年的目标')).not.toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText('速记今日待办'), { target: { value: '确认样品' } });
+      fireEvent.click(screen.getByRole('button', { name: '记下' }));
+      await screen.findByRole('heading', { name: '确认样品' });
+      expect(writes()).toHaveLength(1);
+    });
+
+    it('retains the draft when looking for time tomorrow or changing views', async () => {
+      vi.setSystemTime(new Date('2026-05-01T23:55:00'));
+      mockWorkspace({ tasks: [] });
+      renderScheduleForm(true);
+      fireEvent.change(await screen.findByLabelText('速记今日待办'), { target: { value: '看样稿' } });
+      fireEvent.click(screen.getByRole('button', { name: '查看明天空档' }));
+      await waitFor(() => expect(screen.getByLabelText('速记今日待办')).toHaveValue('看样稿'));
+      await waitFor(() => expect(screen.getByRole('button', { name: '记下' })).toBeEnabled());
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('keeps the phase on a manual first step if the AI service is unavailable', async () => {
+      mockWorkspace({ tasks: [] }, [{ id: 4, name: '春季画册', status: 'in_progress', total_tasks: 2, completed_tasks: 2,
+        phases: [{ id: 32, title: '终稿', is_expanded: false }] }], { aiError: '暂时无法使用 AI' });
+      renderScheduleForm(true);
+      fireEvent.click(await screen.findByRole('button', { name: '用 AI 拆成任务' }));
+      fireEvent.change(await screen.findByLabelText('项目第一步'), { target: { value: '填入刊号' } });
+      fireEvent.click(screen.getByRole('button', { name: '加入项目' }));
+      await screen.findByRole('heading', { name: '填入刊号' });
+      expect(writes().map(([path]) => path)).toEqual(['/projects/4/phases/32/expand', '/tasks']);
+      expect(JSON.parse(writes()[1][1].body)).toMatchObject({ phase_id: 32, project_id: 4, title: '填入刊号' });
+    });
+
+    it.each([
+      { daily_preferences: [{ ...rest, date_overrides: { '2026-05-01': { max_daily_hours: 0, start_time: '09:00', end_time: '16:00' } } }] },
+      { daily_preferences: [rest], tasks: [{ ...task, defer_until: '2026-05-02T10:00:00' }] },
+      { daily_preferences: [rest], habits: [{ id: 4, repeat_days: ['Fri'], start_time: '09:00', end_time: '09:45' }] },
+      { daily_preferences: [rest], tasks: [{ ...task, start_date: '2026-05-02' }] },
+    ])('does not squeeze a session into a protected time (%s)', async (input) => {
+      mockWorkspace(input);
+      renderScheduleForm();
+      await screen.findByRole('button', { name: '查看那天的安排' });
+      expect(screen.queryByText(/先做 15/)).not.toBeInTheDocument();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('retries failed planning reads instead of saying there is nothing to do', async () => {
+      apiRequest.mockImplementation(async (url) => url === '/schedules/planning' ? { error: '网络错误' } : { data: [] });
+      renderScheduleForm();
+      await screen.findByText('暂时读不到项目进度');
+      mockWorkspace();
+      fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
+      await screen.findByRole('heading', { name: task.title });
+      expect(writes()).toHaveLength(0);
+    });
   });
 
   it('prioritizes one actionable suggestion and one upcoming appointment, keeping the rest behind named views', async () => {
@@ -316,9 +621,30 @@ describe('ScheduleForm', () => {
     expect(apiRequest.mock.calls.every(([, options]) => options.method === 'GET')).toBe(true);
   });
 
+  it('never guesses a task slot when calendar constraints cannot be read', async () => {
+    apiRequest.mockImplementation(async (url) => url === '/schedules/planning'
+      ? { error: '暂时读不到可用时间，请重试。' } : { data: [] });
+    await renderPeriodEditor();
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('schedule:add-task', {
+        detail: { task: { id: 88, title: '点选任务' }, period: '下午' },
+      }));
+    });
+    expect(await screen.findByText('暂时读不到可用时间，请重试。')).toBeVisible();
+    expect(apiRequest.mock.calls.some(([, options]) => options?.method === 'POST')).toBe(false);
+  });
+
   it('adds task by quick click event and by HTML5 drag-and-drop', async () => {
     vi.setSystemTime(new Date('2026-05-01T09:00:00'));
     apiRequest.mockImplementation((url, options = {}) => {
+      if (url === '/schedules/planning') {
+        return Promise.resolve({ data: { events: [], tasks: [
+          { kind: 'task', id: 88, title: '点选任务', project_id: 1, estimated_hours: 1 },
+          { kind: 'subtask', id: 99, title: '拖拽子任务', project_id: 1, estimated_hours: 1 },
+        ], daily_preferences: [{ day_of_week: 5, is_workday: true, work_slots: [
+          { start_time: '14:00', end_time: '18:00' }, { start_time: '19:00', end_time: '21:00' },
+        ] }] } });
+      }
       if (url.startsWith('/schedules/daily/')) {
         return Promise.resolve({ data: { events: [], scheduling_summary: null }, error: null });
       }

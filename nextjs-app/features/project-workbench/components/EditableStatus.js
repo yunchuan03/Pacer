@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { StatusBadge } from '@/components/ui/StatusBadge';
+import { pendingLabel } from '@/utils/projectStatus';
 
 const STATUS_ORDER = ['in_progress', 'completed', 'pending'];
 const STATUS_META = {
@@ -12,7 +13,7 @@ const STATUS_META = {
     tone: 'moss',
   },
   pending: {
-    label: '挂起',
+    label: '待开始',
     tone: 'ochre',
   },
   archived: {
@@ -49,7 +50,8 @@ export { getNextStatus, normalizeStatus };
 export default function EditableStatus({ project, onUpdate }) {
   const [isSaving, setIsSaving] = useState(false);
   const currentStatus = normalizeStatus(project.status);
-  const { label, tone } = getStatusMeta(currentStatus);
+  const { label: statusLabel, tone } = getStatusMeta(currentStatus);
+  const label = currentStatus === 'pending' ? pendingLabel(project) : statusLabel;
 
   const handleStatusChange = async () => {
     if (isSaving) {

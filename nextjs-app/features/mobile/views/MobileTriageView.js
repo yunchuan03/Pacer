@@ -1,5 +1,7 @@
 'use client';
 
+import ModelRecovery from '@/components/ai/ModelRecovery';
+
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import {
@@ -25,8 +27,10 @@ import {
   createInitialIdeaTriageState,
   getIdeaCandidateKey,
   getIdeaTodoKey,
+  recordTodoPlacement,
   removeCreatedCandidateProjectsFromState,
 } from '@/lib/pi-kernel/clientHelpers';
+import useSlotPicker from '@/features/schedule-planning/hooks/useSlotPicker';
 import { quickScheduleTodoForToday } from '@/features/schedule-planning/utils/scheduleTaskQuickAdd';
 import { getCurrentUserId } from '@/services/userSession';
 import { aiDraftKeys } from '@/utils/aiDraftStore';
@@ -76,6 +80,8 @@ export default function MobileTriageView() {
     isStreaming,
     activeTool,
     error,
+    retryPrompt,
+    failedPrompt,
     sendMessage,
     updateProfileState,
     abort,
@@ -95,6 +101,7 @@ export default function MobileTriageView() {
   const [confirmBatchApproveOpen, setConfirmBatchApproveOpen] = useState(false);
   const [isBatchApproving, setIsBatchApproving] = useState(false);
   const [batchProgress, setBatchProgress] = useState(null);
+  const slotPicker = useSlotPicker();
   const [addedTodoIds, setAddedTodoIds] = useState({});
   const [addingTodoIds, setAddingTodoIds] = useState({});
   const [creatingProjectIds, setCreatingProjectIds] = useState({});
@@ -228,22 +235,16 @@ export default function MobileTriageView() {
     }
     setAddingTodoIds((prev) => ({ ...prev, [key]: true }));
     try {
-      const { error: reqError, time } = await quickScheduleTodoForToday(todo, currentUserId);
+      const { error: reqError, time, canceled, remaining } = await quickScheduleTodoForToday(todo, currentUserId, slotPicker.choose);
+      if (canceled) return;
       if (reqError) {
         setNotice({ tone: 'error', text: `加入今日日程失败：${reqError}` });
         return;
       }
-      setAddedTodoIds((prev) => ({ ...prev, [key]: true }));
-      if (typeof updateProfileState === 'function') {
-        updateProfileState((prev) => {
-          const prevKeys = Array.isArray(prev?.scheduledTodoKeys) ? prev.scheduledTodoKeys : [];
-          if (prevKeys.includes(key)) {
-            return prev;
-          }
-          return { ...prev, scheduledTodoKeys: [...prevKeys, key] };
-        });
-      }
-      setNotice({ tone: 'success', text: `已将「${todo.title}」安排在今天 ${time}。` });
+      if (!remaining) setAddedTodoIds((prev) => ({ ...prev, [key]: true }));
+      updateProfileState?.((prev) => recordTodoPlacement(prev, key, remaining));
+      setNotice({ tone: 'success', text: '已将「' + todo.title + '」安排在' + time + '。'
+        + (remaining ? '还剩 ' + remaining + ' 分钟待安排。' : '') });
     } finally {
       setAddingTodoIds((prev) => {
         const next = { ...prev };
@@ -419,6 +420,7 @@ export default function MobileTriageView() {
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
+      {slotPicker.dialog}
       {/* 顶部紧凑工具条 */}
       <div className="mb-2 flex shrink-0 items-center justify-between gap-2 rounded-xl border border-rule bg-paper-muted/50 px-2.5 py-1.5">
         <StatusBadge tone={isStreaming ? 'slate-ink' : totalCandidates > 0 ? 'moss' : 'neutral'} dot>
@@ -465,11 +467,7 @@ export default function MobileTriageView() {
         </Button>
       ) : null}
 
-      {error ? (
-        <InlineNotice tone="error" className="mb-2 shrink-0 text-xs">
-          {error}
-        </InlineNotice>
-      ) : null}
+      <ModelRecovery error={error} prompt={failedPrompt} retry={retryPrompt} className="mb-2 shrink-0 text-xs" />
 
       {notice ? (
         <InlineNotice tone={notice.tone} onDismiss={() => setNotice(null)} className="mb-2 shrink-0 text-xs">

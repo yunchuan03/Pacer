@@ -13,6 +13,6 @@ const TaskLibrary = dynamic(() => import('./TaskLibrary'), {
   ),
 });
 
-export default function TaskLibraryPane() {
-  return <TaskLibrary />;
+export default function TaskLibraryPane({ onReturn }) {
+  return <TaskLibrary onReturn={onReturn} />;
 }

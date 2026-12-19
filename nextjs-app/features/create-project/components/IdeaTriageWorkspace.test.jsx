@@ -11,6 +11,9 @@ vi.mock('@/hooks/usePiAgent', () => ({
 
 vi.mock('@/services/scheduleApi', () => ({
   createScheduleEvent: vi.fn(),
+  getPlanningInputs: vi.fn().mockResolvedValue({ data: { tasks: [], daily_preferences: [], events: [
+    { id: 1, status: 'pending', start_time: '2026-12-16T14:00:00', end_time: '2026-12-16T15:30:00' },
+  ] } }),
   getDailySchedule: vi.fn().mockResolvedValue({ data: [
     { id: 1, title: '评审', status: 'pending', start_time: '2026-12-16T14:00:00', end_time: '2026-12-16T15:30:00' },
   ] }),
@@ -100,6 +103,22 @@ describe('CreateProjectForm + IdeaTriageWorkspace', () => {
     createScheduleEvent.mockResolvedValue({ data: { id: 99 }, error: null });
   });
 
+  it('offers a short start or a full slot before booking and keeps the rest of the todo', async () => {
+    vi.setSystemTime(new Date('2026-12-16T17:35:00'));
+    const agent = createTriageAgentState({ updateProfileState: vi.fn() });
+    agent.profileState.looseTodos[0].estimatedMinutes = 60;
+    usePiAgent.mockImplementation(({ profileId }) => profileId === 'idea-triage' ? agent : createClarifierAgentState());
+    render(<CreateProjectForm onGeneratePlan={vi.fn()} loading={false} />);
+    fireEvent.click(screen.getByRole('button', { name: '加入今日日程' }));
+    const short = await screen.findByRole('button', { name: /今天 17:35–18:00 · 先做 25 分钟/ });
+    expect(screen.getByRole('button', { name: /明天 .*完整安排/ })).toBeVisible();
+    expect(createScheduleEvent).not.toHaveBeenCalled();
+    fireEvent.click(short);
+    await waitFor(() => expect(createScheduleEvent).toHaveBeenCalledTimes(1));
+    expect(agent.updateProfileState.mock.calls.at(-1)[0](agent.profileState).looseTodos[0].estimatedMinutes).toBe(35);
+    expect(screen.queryByText('已加入日程')).not.toBeInTheDocument();
+  });
+
   it('adds a loose todo directly to today schedule and fills candidate project into unlocked GoalForm', async () => {
     vi.setSystemTime(new Date('2026-12-16T14:15:00'));
     const onGeneratePlan = vi.fn();
@@ -123,7 +142,7 @@ describe('CreateProjectForm + IdeaTriageWorkspace', () => {
         })
       );
     });
-    expect(screen.getByText('已加入今日日程')).toBeInTheDocument();
+    expect(screen.getByText('已加入日程')).toBeInTheDocument();
 
     // 3. 候选项目「先调到表单微调」会填入表单并自动切换至 GoalForm，且无需强制对话即可直接生成
     fireEvent.click(screen.getByRole('button', { name: '先调到表单微调' }));

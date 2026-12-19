@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { addDays, format } from 'date-fns';
 import { FaMinus, FaPlus } from 'react-icons/fa';
 import { PROJECT_TYPES, PRIORITY_LEVELS, VALIDATION } from '@/constants/index';
 import { Button } from '@/components/ui/button';
@@ -20,6 +21,14 @@ import usePersistedState from '@/hooks/usePersistedState';
 import PlanRequirementChat from './PlanRequirementChat';
 
 const MAX_REASONABLE_PLAN_DAYS = 120;
+
+function estimateDays(goal, hoursPerDay, hours) {
+  const workload = hours ?? goal.replace(/(?:每[日天]|一天)\s*\d+(?:\.\d+)?\s*(?:小时|h)/gi, '')
+    .match(/(\d+(?:\.\d+)?)\s*(?:小时|h\b)/i)?.[1];
+  if (Number(workload) > 0 && hoursPerDay > 0) return Math.ceil(Number(workload) / hoursPerDay);
+  const duration = goal.match(/(\d+)\s*(天|周|星期)/);
+  return duration && hours == null ? Number(duration[1]) * (duration[2] === '天' ? 1 : 7) : 0;
+}
 
 const PRIORITY_OPTIONS = [
   { value: PRIORITY_LEVELS.LOW, label: '低' },
@@ -156,6 +165,8 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
   );
   const [chatValidationHint, setChatValidationHint] = useState(null);
   const [manualApproved, setManualApproved] = useState(false);
+  const [workload, setWorkload] = useState(null);
+  const [undecided, setUndecided] = useState(false);
 
   const {
     messages,
@@ -163,6 +174,8 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
     isStreaming,
     activeTool,
     error,
+    retryPrompt,
+    failedPrompt,
     sendMessage,
     abort,
     resetSession,
@@ -212,9 +225,9 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
     resetSessionRef.current?.();
   }, [currentUserId, draft, setFormData]);
 
-  const tomorrow = new Date();
-  tomorrow.setDate(tomorrow.getDate() + 1);
-  const minDate = tomorrow.toISOString().split('T')[0];
+  const minDate = format(addDays(new Date(), 1), 'yyyy-MM-dd');
+  const days = estimateDays(formData.goal, formData.availableHoursPerDay, workload);
+  const suggestion = days > 0 && days <= 3650 ? addDays(new Date(), days) : null;
   const hoursDisplay = useMemo(
     () => formatHours(formData.availableHoursPerDay),
     [formData.availableHoursPerDay]
@@ -223,7 +236,7 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
   const showLongHorizonNotice = planDays !== null && planDays > MAX_REASONABLE_PLAN_DAYS;
 
   const hasRequiredFields = Boolean(formData.goal.trim() && formData.endDate);
-  const canStartChat = hasRequiredFields;
+  const canStartChat = Boolean(formData.goal.trim());
   const safeProfileState = profileState || initialProfileState;
   const safeMessages = useMemo(() => (Array.isArray(messages) ? messages : []), [messages]);
   const hasAssistantReply = useMemo(
@@ -251,9 +264,10 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
 
   const handleChange = (e) => {
     const { name, value } = e.target;
+    if (name === 'goal' || name === 'endDate') setUndecided(false);
     setFormData((prev) => {
       const next = { ...prev, [name]: value };
-      if (next.goal.trim() && next.endDate) {
+      if (next.goal.trim()) {
         setChatValidationHint(null);
       }
       return next;
@@ -272,7 +286,7 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
 
   const handleStartChat = () => {
     if (!canStartChat) {
-      setChatValidationHint('请先填写「目标」和「目标完成日期」，再开始需求对话。');
+      setChatValidationHint('写下目标就可以开始需求对话。');
       return false;
     }
     setChatValidationHint(null);
@@ -282,7 +296,7 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
 
   const handleSendMessage = (messageText) => {
     if (!canStartChat) {
-      setChatValidationHint('请先填写「目标」和「目标完成日期」，再发送需求对话消息。');
+      setChatValidationHint('写下目标就可以开始需求对话。');
       return false;
     }
     const trimmed = `${messageText || ''}`.trim();
@@ -414,8 +428,33 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
             value={formData.endDate}
             onChange={handleChange}
             className="font-mono tabular-nums"
-            required
           />
+          {canStartChat && !formData.endDate && (
+            <div className="space-y-1 text-sm text-ink-muted">
+              <p>可以先聊，生成计划前再定日期。</p>
+              {workload !== null && !undecided && (
+                <Input type="number" min="0.25" step="any" aria-label="预计总工时" placeholder="预计总工时（小时）"
+                  value={workload} onChange={(e) => setWorkload(e.target.value)} />
+              )}
+              <div className="flex flex-wrap gap-1">
+                {suggestion && !undecided ? (
+                  <Button type="button" variant="secondary" className="min-h-11" onClick={() =>
+                    handleChange({ target: { name: 'endDate', value: format(suggestion, 'yyyy-MM-dd') } })}>
+                    采用建议 · {format(suggestion, 'M月d日')}（约 {days} 天）
+                  </Button>
+                ) : workload === null || undecided ? (
+                  <Button type="button" variant="ghost" className="min-h-11" onClick={() => {
+                    setUndecided(false);
+                    if (!suggestion) setWorkload('');
+                  }}>估算日期</Button>
+                ) : null}
+                {!undecided && <Button type="button" variant="ghost" className="min-h-11" onClick={() => {
+                  setUndecided(true);
+                  document.getElementById('planRequirementInput')?.focus();
+                }}>暂不确定</Button>}
+              </div>
+            </div>
+          )}
           {showLongHorizonNotice ? (
             <InlineNotice tone="warning" className="mt-2 text-xs leading-5">
               当前目标跨度约为 <span className="font-sans font-medium tabular-nums">{planDays}</span>{' '}
@@ -497,6 +536,8 @@ export default function GoalForm({ generatePlan, loading, draft = null, onClearD
         isStreaming={isStreaming}
         activeTool={activeTool}
         error={error}
+        retryPrompt={retryPrompt}
+        failedPrompt={failedPrompt}
         canStartChat={canStartChat}
         validationHint={chatValidationHint}
         hasAssistantReply={hasAssistantReply}

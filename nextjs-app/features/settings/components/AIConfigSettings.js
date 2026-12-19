@@ -414,7 +414,7 @@ const AIConfigSettings = () => {
 
       {configs.length === 0 ? (
         <div className="rounded-md border border-dashed border-rule bg-paper-muted px-6 py-10 text-center text-sm text-ink-muted">
-          还没有 AI 配置，先添加一个模型配置以启用规划与日程功能。
+          日程和路线推荐可以直接使用。需要 AI 拆解目标或整理灵感时，再添加模型。
         </div>
       ) : (
         <div className="divide-y divide-rule border-t border-rule">

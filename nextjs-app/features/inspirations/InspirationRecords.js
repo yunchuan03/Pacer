@@ -9,6 +9,7 @@ import SwipeActionRow from '@/features/mobile/components/SwipeActionRow';
 import useForegroundSync from '@/hooks/useForegroundSync';
 import { getInspirationFragments } from '@/services/inspirationService';
 import InspirationRecordDialog from './InspirationRecordDialog';
+import InspirationSchedule from './InspirationSchedule';
 
 const pageSize = 10;
 const filters = [
@@ -66,6 +67,7 @@ function InspirationCard({ item, swipeActions, isOpen, onOpenChange, onAction })
         >
           <div className="min-h-[60px] space-y-2 rounded-xl border border-rule bg-paper-muted/30 px-3.5 py-4">
             {content}
+            <InspirationSchedule item={item} />
           </div>
         </SwipeActionRow>
       </li>
@@ -75,7 +77,8 @@ function InspirationCard({ item, swipeActions, isOpen, onOpenChange, onAction })
   return (
     <li className="space-y-2 rounded-lg border border-rule bg-paper-muted/30 p-3.5">
       {content}
-      <div className="-mb-1.5 flex justify-end gap-1">
+      <div className="-mb-1.5 flex flex-wrap justify-end gap-1">
+        <InspirationSchedule item={item} />
         <Button type="button" variant="ghost" size="sm" className="min-h-11 px-2 text-ink-muted" onClick={edit}>
           <FiEdit2 aria-hidden="true" />编辑
         </Button>

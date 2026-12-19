@@ -8,7 +8,7 @@ import ScheduleTaskWorkActions from './ScheduleTaskWorkActions';
 import ScheduleEventCard from './ScheduleEventCard';
 
 export default function AgendaList({
-  agenda, schedule, filter, selected, onSelect, onEdit, mobile, onPlan,
+  agenda, schedule, filter, selected, onSelect, onEdit, mobile, onPlan, emptyState,
 }) {
   const { plan } = schedule.planning || {};
   const fixed = filter === 'open' ? agenda.open : filter === 'completed' ? agenda.completed :
@@ -21,6 +21,7 @@ export default function AgendaList({
   }
   entries.sort((left, right) => left.start - right.start);
   if (!entries.length) {
+    if (filter === 'all' && emptyState) return emptyState;
     return <p className="py-12 text-center text-sm text-ink-body">{filter === 'all' ? '这天还没有安排' : '这个分类下没有日程'}</p>;
   }
 
@@ -33,7 +34,7 @@ export default function AgendaList({
         const history = event?.work_log?.completion === 'segment';
         const completed = !history && isCompletedEvent(event);
         if (expanded && event) {
-          return <ScheduleEventCard key={id} event={event} issue={issue} allEvents={schedule.events}
+          return <ScheduleEventCard key={id} event={event} issue={issue} allEvents={schedule.events} plan={plan}
             currentDate={schedule.currentDate} focusLabel={isInProgressEvent(event) ? '进行中' : null}
             onCollapse={() => onSelect(null)} mobile={mobile}
             disabled={schedule.busy || schedule.isEventMutating?.(id)} allowTimeEditing={false}
@@ -62,7 +63,7 @@ export default function AgendaList({
                 <span className="break-words">{block.task.project_name} · {block.minutes} 分钟</span>
                 {plan.firstBlocks.get(block.key) === block ? (
                   <>
-                    {agenda.today ? <ScheduleTaskWorkActions block={block} onStatusToggle={schedule.handleStatusToggle}
+                    {agenda.today ? <ScheduleTaskWorkActions block={block} plan={plan} onStatusToggle={schedule.handleStatusToggle}
                       disabled={schedule.busy || schedule.planning.refreshing} /> : null}
                     <Button type="button" variant="secondary" size="sm" className="min-h-11" disabled={schedule.busy || schedule.planning.refreshing}
                       onClick={() => { onSelect(null); void schedule.handleFixBlocks(block); }}>固定这段时间</Button>

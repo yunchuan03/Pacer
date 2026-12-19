@@ -7,6 +7,7 @@ import { FiChevronDown, FiSliders } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/utils/cn';
 import { duration, finishTime } from '../utils/taskForecast';
+import { placementOptions, slotLabel } from '../utils/placementOptions';
 import RoutePicker from './RoutePicker';
 import TodayTaskChoices from './TodayTaskChoices';
 import DayBudgetEditor from './DayBudgetEditor';
@@ -124,11 +125,14 @@ function PlanBlocks({ plan, onFix, locked, picking }) {
   );
 }
 
-export default function RollingPlan({ planning, disabled, onBudgetChange, onDateChange, onFix, onRelease, onFollow, children }) {
+export default function RollingPlan({
+  planning, disabled, onBudgetChange, onDateChange, onFix, onRelease, onFollow,
+  initialProject, onViewDay, onSchedule, emptyState, children,
+}) {
   const [editing, setEditing] = useState(false);
   const [showSlots, setShowSlots] = useState(false);
   const [customizing, setCustomizing] = useState(false);
-  const [destination, setDestination] = useState(null);
+  const [destination, setDestination] = useState(initialProject || null);
   const [preview, setPreview] = useState(null);
   const plan = planning?.plan;
   const routes = useMemo(() => plan?.compareRoutes(destination) ?? [], [plan, destination]);
@@ -139,10 +143,35 @@ export default function RollingPlan({ planning, disabled, onBudgetChange, onDate
     </div>
   ) : null}{children}</>;
   const { day, enabled, choices: rows } = plan;
+  if (destination && !routes.some((route) => route.preferred)) {
+    const tasks = plan.inputs.tasks.filter((task) => task.project_id === destination);
+    const blocked = tasks.find((task) => task.blocking_tasks?.length);
+    const booked = [...plan.forecasts.values()].find((row) => row.task.project_id === destination && row.reservation);
+    const next = plan.days.flatMap((date) => date.blocks).find((block) => block.task.project_id === destination);
+    const start = booked?.reservation?.from ?? next?.start;
+    const manual = !enabled && tasks.map((task) => ({
+      task, slot: placementOptions(plan.inputs, { task, now: plan.now, date: day.date, days: plan.days })[0],
+    })).filter((item) => item.slot).sort((a, b) => a.slot.start - b.slot.start)[0];
+    const reason = !tasks.length ? '这个项目暂时没有可排的任务。'
+      : blocked && tasks.every((task) => task.blocking_tasks?.length) ? '先完成「' + blocked.blocking_tasks[0] + '」，再做「' + blocked.title + '」。'
+      : manual ? '仅安排这一次 · ' + manual.task.title
+      : start ? (booked?.task.title || next.task.title) + ' · ' + finishTime(start, plan.now)
+      : '今天没有合适的空档。';
+    return <section aria-label="项目路线" className="space-y-3 py-6 text-center">
+      <h2 className="break-words text-xl font-semibold">{tasks[0]?.project_name || '项目路线'}</h2>
+      <p className="break-words text-sm text-ink-body">{reason}</p>
+      {manual ? <Button className="min-h-12" disabled={disabled || planning.refreshing}
+        onClick={() => onSchedule(manual.task, manual.slot)}>
+        {manual.slot.shortMinutes ? '先做 ' + manual.slot.shortMinutes + ' 分钟' : '安排'} · {slotLabel(manual.slot, plan.now)}
+      </Button> : start ? <Button className="min-h-12" onClick={() => onViewDay(new Date(start))}>查看对应安排</Button> : null}
+      <Button variant="ghost" className="min-h-12" onClick={() => setDestination(null)}>查看全部安排</Button>
+    </section>;
+  }
   const destinations = new Set(rows.filter((row) => !row.fixed).map((row) => row.task.project_id));
   const navigating = routes.length > 0;
   const picking = rows.length > 0;
   const manual = !navigating || customizing;
+  const suggest = emptyState && !picking && !day.blocks.length;
   const custom = Boolean(day.weekly?.date_overrides?.[day.key]);
   const locked = disabled || planning.refreshing;
   const selected = routes.find((option) => option.key === preview) || routes.find((option) => option.preferred)
@@ -201,7 +230,7 @@ export default function RollingPlan({ planning, disabled, onBudgetChange, onDate
         {day.blocks.length && (!picking || showSlots) ? (
           <PlanBlocks plan={plan} onFix={onFix} locked={locked} picking={picking} />
         ) : null}
-        {!picking && !day.blocks.length ? (
+        {suggest ? emptyState : !picking && !day.blocks.length ? (
           <p className="pb-2 text-xs leading-5 text-ink-body">
             {!enabled ? '智能安排已关闭，可在每日偏好中开启。' : day.rest ? '这天保留给休息，需要工作时可单独调整。'
               : !plan.projects.length ? '有进行中的项目任务后，会按截止日分配每天的工作量。'
@@ -209,7 +238,11 @@ export default function RollingPlan({ planning, disabled, onBudgetChange, onDate
               : plan.projects.some((project) => project.blocked) ? '有任务在等待前置任务完成，详情见项目进度。' : '这天没有额外的项目任务。'}
           </p>
         ) : null}
-        <div className="pb-2">{children}</div>
+        {suggest && (day.rest || !enabled) ? <button type="button" aria-expanded={showSlots}
+          className="flex min-h-12 w-full items-center justify-between border-t border-rule text-sm text-ink-body"
+          onClick={() => setShowSlots(!showSlots)}>手动安排<FiChevronDown aria-hidden="true" className={cn(showSlots && 'rotate-180')} />
+        </button> : null}
+        {!suggest || (showSlots && (day.rest || !enabled)) ? <div className="pb-2">{children}</div> : null}
       </> : null}
       {!picking ? week : null}
       {plan.projects.length ? (

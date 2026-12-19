@@ -13,6 +13,7 @@ import { InlineNotice } from '@/components/ui/InlineNotice';
 import { StatusBadge } from '@/components/ui/StatusBadge';
 import LoadingSpinner from '@/components/ui/LoadingSpinner';
 import TaskScheduleControl from '@/features/schedule-planning/components/TaskScheduleControl';
+import { pendingLabel, startLabel } from '@/utils/projectStatus';
 import PhaseActionDialog from './PhaseActionDialog';
 import { getRollingWaveSummary } from '../utils/rollingWaveUtils';
 import {
@@ -312,16 +313,16 @@ const DetailOverview = ({
                 className="rounded-lg"
               >
                 <FiPlay className="h-3.5 w-3.5" />
-                <span>{isUpdatingStatus ? '启用中...' : '开始推进（加入日程）'}</span>
+                <span>{isUpdatingStatus ? '启用中...' : startLabel(project) + '（加入日程）'}</span>
               </Button>
             ) : null}
             {normalizedProjectStatus === 'in_progress' ? (
               <Link
-                href="/schedule"
-                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rule bg-paper px-3 font-sans text-xs font-medium text-ink transition-colors hover:bg-paper-muted"
+                href={'/schedule?project=' + project.id}
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-lg border border-rule bg-paper px-3 font-sans text-sm font-medium text-ink transition-colors hover:bg-paper-muted"
               >
                 <FiCalendar className="h-3.5 w-3.5 text-slate-ink" />
-                <span>前往日程排程</span>
+                <span>查看今日路线</span>
               </Link>
             ) : null}
             {typeof onProjectStatusChange === 'function' ? (
@@ -360,7 +361,7 @@ const DetailOverview = ({
         </div>
         {normalizedProjectStatus === 'pending' ? (
           <InlineNotice tone="warning" className="text-xs leading-5">
-            当前项目处于「待开始」状态，任务暂不会出现在「日程」页面的任务库中；点击右上角「开始推进（加入日程）」即可同步排程。
+            当前项目处于「{pendingLabel(project)}」状态，启用后将按剩余工作量排程。
           </InlineNotice>
         ) : null}
         {normalizedProjectStatus === 'archived' ? (

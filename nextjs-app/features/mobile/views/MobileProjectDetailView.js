@@ -2,6 +2,8 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
+import Link from 'next/link';
+import { pendingLabel, startLabel } from '@/utils/projectStatus';
 import {
   FiArchive,
   FiCheck,
@@ -240,6 +242,7 @@ export default function MobileProjectDetailView() {
     try {
       const { error: reqError } = await createTask({
         project_id: project.id,
+        ...(!tasks.length && rollingWave.nextUnexpandedPhase ? { phase_id: rollingWave.nextUnexpandedPhase.id } : {}),
         title,
         estimated_hours: 1,
         status: 'pending',
@@ -344,6 +347,7 @@ export default function MobileProjectDetailView() {
   const statusKey = String(project.status || 'in_progress').toLowerCase();
   const isArchived = statusKey === 'archived';
   const statusInfo = PROJECT_STATUS_LABEL[statusKey] || PROJECT_STATUS_LABEL.in_progress;
+  const initialPhase = !tasks.length && !isArchived && statusKey !== 'completed' && rollingWave.nextUnexpandedPhase;
   const phaseIdSet = new Set(rollingWave.phaseEntries.map((entry) => entry.phase.id));
   const orphanTasks = tasks.filter((task) => !task.phase_id || !phaseIdSet.has(task.phase_id));
   const editingTask = tasks.find((task) => task.id === editingTaskId);
@@ -440,7 +444,7 @@ export default function MobileProjectDetailView() {
               className="shrink-0 rounded-full"
             >
               <StatusBadge tone={statusInfo.tone} dot>
-                {statusInfo.label}
+                {statusKey === 'pending' ? pendingLabel({ ...project, tasks }) : statusInfo.label}
               </StatusBadge>
             </button>
             <button
@@ -475,6 +479,13 @@ export default function MobileProjectDetailView() {
             {project.end_date ? <span>截止 {project.end_date}</span> : null}
           </div>
         </div>
+        {statusKey === 'in_progress' && tasks.length > completedTasks ? (
+          <Link href={'/m?project=' + project.id} className="inline-flex min-h-12 items-center text-sm font-medium text-moss">查看今日路线</Link>
+        ) : statusKey === 'pending' ? (
+          <Button className="min-h-12" disabled={mutatingProject} onClick={handleToggleProjectStatus}>
+            {startLabel({ ...project, tasks })}
+          </Button>
+        ) : null}
       </section>
 
       {isArchived ? (
@@ -525,7 +536,15 @@ export default function MobileProjectDetailView() {
 
       {activeTab === 'tasks' ? (
         <div className="space-y-3">
-          {rollingWave.readyForNextWave ? (
+          {initialPhase ? (
+            <section className="space-y-2 rounded-xl bg-moss-soft/40 p-3">
+              <h2 className="break-words text-base font-semibold">下一阶段 · {initialPhase.title}</h2>
+              {initialPhase.deliverable ? <p className="break-words text-sm text-ink-body">{initialPhase.deliverable}</p> : null}
+              <Button className="min-h-12" onClick={() => setPhaseSheetState({
+                open: true, mode: 'expand', targetPhase: initialPhase, initialTab: 'ai',
+              })}>展开阶段任务</Button>
+            </section>
+          ) : rollingWave.readyForNextWave ? (
             <section className="space-y-2.5 rounded-2xl border border-moss/35 bg-moss-soft/35 p-3.5">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-moss">
                 <FiCheckCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -619,7 +638,7 @@ export default function MobileProjectDetailView() {
               aria-label="新增任务标题"
               value={newTaskTitle}
               onChange={(event) => setNewTaskTitle(event.target.value)}
-              placeholder="快速添加一条任务…"
+              placeholder={initialPhase ? '或直接写下这个阶段的第一步' : '快速添加一条任务…'}
               className="min-h-[42px] flex-1 rounded-xl bg-paper text-sm"
               disabled={addingTask}
             />
@@ -634,11 +653,7 @@ export default function MobileProjectDetailView() {
             </Button>
           </form>
 
-          {tasks.length === 0 ? (
-            <p className="rounded-xl border border-dashed border-rule px-4 py-6 text-center text-xs text-ink-muted">
-              当前还没有任务，可以在上方快速添加，或前往「阶段路标」展开下一阶段。
-            </p>
-          ) : rollingWave.phaseEntries.length > 0 ? (
+          {tasks.length === 0 ? null : rollingWave.phaseEntries.length > 0 ? (
             <div className="space-y-4">
               {rollingWave.phaseEntries
                 .filter((entry) => entry.tasks.length > 0)

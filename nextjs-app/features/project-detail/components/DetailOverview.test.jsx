@@ -181,7 +181,7 @@ describe('DetailOverview', () => {
       />
     );
 
-    expect(screen.getByText('前往日程排程')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '查看今日路线' })).toHaveAttribute('href', '/schedule?project=1');
     expect(screen.queryByText('所有任务都已完成，当前没有待推进项。')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '展开下一阶段任务' })).toBeInTheDocument();
 

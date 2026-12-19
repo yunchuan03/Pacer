@@ -135,18 +135,19 @@ function taskView(task, relations, { subtasks = relations.subtasks.get(task.id) 
 function projectRelations(db) {
   const projectCounts = new Map();
   const phaseCounts = new Map();
-  function count(counts, id, completed) {
+  function count(counts, id, completed, started = false) {
     let entry = counts.get(id);
     if (!entry) {
-      entry = { total: 0, completed: 0 };
+      entry = { total: 0, completed: 0, started: 0 };
       counts.set(id, entry);
     }
     entry.total += 1;
     entry.completed += completed;
+    if (started) entry.started += 1;
   }
   for (const task of db.tasks) {
     const completed = Number(done(task.status));
-    count(projectCounts, task.project_id, completed);
+    count(projectCounts, task.project_id, completed, task.status === 'in_progress');
     if (task.phase_id != null) count(phaseCounts, task.phase_id, completed);
   }
   return { projectCounts, phaseCounts, phases: groupRows(db.phases, 'project_id') };
@@ -179,6 +180,7 @@ function projectView(project, relations) {
     phases,
     total_tasks: total,
     completed_tasks: completed,
+    in_progress_tasks: relations.projectCounts.get(project.id)?.started || 0,
     progress: total ? Math.round(completed / total * 100) : 0,
   };
 }
@@ -380,10 +382,16 @@ function updateTaskProgress(db, add, update, body) {
   if (!source || !['task', 'subtask'].includes(kind)) throw new Error('找不到对应的项目任务');
   const task = kind === 'subtask' ? find(db.tasks, source.task_id) : source;
   const table = kind === 'subtask' ? 'subtasks' : 'tasks';
-  if (!['complete', 'remaining', 'defer'].includes(action) ||
+  const undo = action === 'undo_defer';
+  if (!['complete', 'remaining', 'defer', 'undo_defer'].includes(action) ||
       (action === 'remaining' && (!Number.isInteger(minutes) || minutes < 1 || minutes > 600000)) ||
       ((action === 'defer' || until) && !Number.isFinite(+new Date(until || '')))) throw new Error('无效的任务进度');
   let event = null;
+  if (undo && (body.event_id || !source.defer_until ||
+      +new Date(source.defer_until) !== +new Date(body.expected_defer_until) ||
+      (until && +new Date(until) > +new Date(body.start_time)))) {
+    throw new Error('推迟时间已变化，保留当前安排。');
+  }
   if (body.event_id) {
     event = find(db.events, body.event_id);
     if (event.source_type !== kind || event.source_id !== id || !['pending', 'in_progress'].includes(event.status)) {
@@ -391,7 +399,8 @@ function updateTaskProgress(db, add, update, body) {
     }
   } else {
     const start = +new Date(body.start_time);
-    if (!(+new Date(body.end_time) > start) || (source.defer_until && +new Date(source.defer_until) > start) ||
+    if (undo && findConflict(db.events, new Date(start), new Date(body.end_time))) throw new Error('时段已被占用，保留当前安排。');
+    if (!(+new Date(body.end_time) > start) || (!undo && source.defer_until && +new Date(source.defer_until) > start) ||
         done(source.status) || done(task.status) || task.blocking_tasks?.length ||
         find(db.projects, task.project_id).status !== 'in_progress' ||
         (kind === 'task' && db.subtasks.some((child) => child.task_id === id)) ||
@@ -536,7 +545,7 @@ function generateSchedule(db, add, day, force, notBefore, habitsOnly = false) {
   return { events: eventsOn(db, day), scheduling_summary: summary };
 }
 
-function handle(db, path, method, params, body, recordChange = () => {}) {
+function handle(db, path, method, params, body, recordChange = () => {}, requestKey) {
   const [resource, id, action, qualifier] = path.split('/').filter(Boolean);
   const { add, update, remove, removeWhere } = workspaceEditor(db, recordChange);
   if (resource === 'sync' && id === 'summary') return { revision: String(db.revision) };
@@ -653,6 +662,12 @@ function handle(db, path, method, params, body, recordChange = () => {}) {
     if (id === 'progress' && method === 'POST') return updateTaskProgress(db, add, update, body);
     if (id === 'events' && !qualifier) {
       if (!action && method === 'POST') {
+        if (requestKey?.startsWith('inspiration:') && body.source_type === 'custom') {
+          const existing = db.events.find((row) => row.inspiration_key === requestKey);
+          if (existing) return eventView(db, existing);
+          if (findConflict(db.events, new Date(body.start_time), new Date(body.end_time))) throw new Error('时段已被占用，请换个时间。');
+          return eventView(db, createEvent(add, { ...body, inspiration_key: requestKey }));
+        }
         if (body.source_id && ['task', 'subtask'].includes(body.source_type)) {
           const source = eventSource(db, body);
           if (!source) throw new Error('找不到对应的项目任务');
@@ -684,8 +699,14 @@ function handle(db, path, method, params, body, recordChange = () => {}) {
       const start = body.start_time ?? event.start_time;
       const end = body.end_time ?? event.end_time;
       if (!(+new Date(end) > +new Date(start))) throw new Error('结束时间须晚于开始时间');
+      const { expected_start_time: from, expected_end_time: to, ...changes } = body;
+      if (from || to) {
+        if (+new Date(from) !== +new Date(event.start_time) || +new Date(to) !== +new Date(event.end_time)
+            || !['pending', 'in_progress'].includes(event.status)) throw new Error('日程已变化，保留当前安排。');
+        if (findConflict(db.events, new Date(start), new Date(end), event.id)) throw new Error('时段已被占用，保留当前安排。');
+      }
       if (body.status && body.status !== event.status) setEventStatus(db, update, event, body.status);
-      return eventView(db, method === 'GET' ? event : update('events', event, body));
+      return eventView(db, method === 'GET' ? event : update('events', event, changes));
     }
   }
   if (resource === 'inspirations') {
@@ -828,7 +849,7 @@ export function createDeviceRequest(transaction = transactWorkspace) {
       }
       const body = options.body ? JSON.parse(options.body) : {};
       const data = await transaction(
-        (db, recordChange) => handle(db, url.pathname, method, url.searchParams, body, recordChange),
+        (db, recordChange) => handle(db, url.pathname, method, url.searchParams, body, recordChange, options.headers?.['Idempotency-Key']),
         { write: method !== 'GET' && !url.pathname.startsWith('/auth/') }
       );
       return { data, error: null };

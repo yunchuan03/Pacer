@@ -3,6 +3,7 @@ import { format } from 'date-fns';
 import { buildRollingPlan } from './rollingPlan';
 import { changeTodayTasks, finishTime, todayChoices } from './taskForecast';
 import { findOpenSlot } from './scheduleSlots';
+import { deferProposal, placementOptions, slotLabel } from './placementOptions';
 
 const monday = '2026-12-14';
 const makeTime = (time, date = monday) => new Date(date + 'T' + time);
@@ -22,6 +23,29 @@ const plan = (extra = {}, at = now) => buildRollingPlan({
 const loads = (result) => result.days.slice(0, 3).map((day) => day.planned);
 
 describe('rolling workload', () => {
+  it('offers a short start and the next full slot, respecting pauses, habits and rest days', () => {
+    const friday = makeTime('16:35', '2026-12-18');
+    const pending = { ...task, remaining_minutes: 60 };
+    const input = { daily_preferences: weekly, events: [], tasks: [pending],
+      habits: [{ id: 5, name: '早会', repeat_days: ['Mon'], start_time: '09:00', end_time: '09:20' }] };
+    const find = () => placementOptions(input, { task, now: friday, date: friday }).map((slot) => slotLabel(slot, friday));
+    expect(find()).toEqual(['今天 16:35–17:00', '12月21日 09:20–10:20']);
+    pending.defer_until = '2026-12-21T15:00:00';
+    expect(find()).toEqual(['12月21日 15:00–16:00']);
+    pending.blocking_tasks = ['审批'];
+    expect(find()).toEqual([]);
+  });
+
+  it('forecasts a flexible deferral with the same algorithm as a real replan', () => {
+    const input = { daily_preferences: weekly, tasks: [{ ...task, remaining_minutes: 30 }], events: [] };
+    const before = buildRollingPlan(input, now);
+    const proposal = deferProposal(input, before, null, before.days[0].blocks[0], now);
+    expect(+proposal.start).toBe(+makeTime('09:30'));
+    expect(input.tasks[0].defer_until).toBeUndefined();
+    input.tasks[0].defer_until = proposal.start;
+    expect(buildRollingPlan(input, now).days[0].blocks[0].start).toBe(+proposal.start);
+  });
+
   it('uses the chosen minutes only today and forecasts when the entire task will finish', () => {
     const input = { tasks: [task], daily_preferences: weekly, events: [] };
     const choose = (minutes) => buildRollingPlan(input, now, now, minutes ? [{ key: 'task:1', minutes }] : []);

@@ -1,5 +1,7 @@
 'use client';
 
+import ModelRecovery from '@/components/ai/ModelRecovery';
+
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FiArrowRight,
@@ -24,8 +26,10 @@ import {
   getIdeaCandidateKey,
   getIdeaCandidateCreationKey,
   getIdeaTodoKey,
+  recordTodoPlacement,
   removeCreatedCandidateProjectsFromState,
 } from '@/lib/pi-kernel/clientHelpers';
+import useSlotPicker from '@/features/schedule-planning/hooks/useSlotPicker';
 import { quickScheduleTodoForToday } from '@/features/schedule-planning/utils/scheduleTaskQuickAdd';
 import { getCurrentUserId } from '@/services/userSession';
 import {
@@ -100,6 +104,7 @@ export default function IdeaTriageWorkspace({
   onProjectMutated,
   isApproving = false,
 }) {
+  const slotPicker = useSlotPicker();
   const [addedTodoIds, setAddedTodoIds] = useState({});
   const [addingTodoIds, setAddingTodoIds] = useState({});
   const [localCreatedProjectIds, setLocalCreatedProjectIds] = useState({});
@@ -124,6 +129,8 @@ export default function IdeaTriageWorkspace({
     isStreaming,
     activeTool,
     error,
+    retryPrompt,
+    failedPrompt,
     sendMessage,
     updateProfileState,
     abort,
@@ -466,27 +473,18 @@ export default function IdeaTriageWorkspace({
     setTodoNotice(null);
     setAddingTodoIds((prev) => ({ ...prev, [todoKey]: true }));
     try {
-      const { error: reqError, time } = await quickScheduleTodoForToday(todo, currentUserId);
+      const { error: reqError, time, canceled, remaining } = await quickScheduleTodoForToday(todo, currentUserId, slotPicker.choose);
+      if (canceled) return;
 
       if (reqError) {
         setTodoNotice({ tone: 'error', text: `加入今日日程失败：${reqError}` });
         return;
       }
 
-      setAddedTodoIds((prev) => ({ ...prev, [todoKey]: true }));
-      if (typeof updateProfileState === 'function') {
-        updateProfileState((prev) => {
-          const prevKeys = Array.isArray(prev?.scheduledTodoKeys) ? prev.scheduledTodoKeys : [];
-          if (prevKeys.includes(todoKey)) {
-            return prev;
-          }
-          return {
-            ...prev,
-            scheduledTodoKeys: [...prevKeys, todoKey],
-          };
-        });
-      }
-      setTodoNotice({ tone: 'success', text: `已将「${todo.title}」安排在今天 ${time}。` });
+      if (!remaining) setAddedTodoIds((prev) => ({ ...prev, [todoKey]: true }));
+      updateProfileState?.((prev) => recordTodoPlacement(prev, todoKey, remaining));
+      setTodoNotice({ tone: 'success', text: '已将「' + todo.title + '」安排在' + time + '。'
+        + (remaining ? '还剩 ' + remaining + ' 分钟待安排。' : '') });
     } finally {
       setAddingTodoIds((prev) => {
         const next = { ...prev };
@@ -498,6 +496,7 @@ export default function IdeaTriageWorkspace({
 
   return (
     <section aria-label="AI 灵感梳理工作区" className="w-full min-w-0 space-y-4">
+      {slotPicker.dialog}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rule bg-paper-muted/40 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <FiFeather className="h-4 w-4 shrink-0 text-seal" aria-hidden="true" />
@@ -527,11 +526,7 @@ export default function IdeaTriageWorkspace({
         />
       ) : null}
 
-      {error ? (
-        <InlineNotice tone="error" className="text-xs">
-          {error}
-        </InlineNotice>
-      ) : null}
+      <ModelRecovery error={error} prompt={failedPrompt} retry={retryPrompt} className="text-xs" />
 
       {todoNotice ? (
         <InlineNotice
@@ -897,7 +892,7 @@ export default function IdeaTriageWorkspace({
                           {isAdded ? (
                             <>
                               <FiCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>已加入今日日程</span>
+                              <span>已加入日程</span>
                             </>
                           ) : (
                             <>

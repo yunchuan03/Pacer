@@ -205,6 +205,7 @@ export function usePiAgent({
 
   const sessionIdRef = useRef(null);
   const messagesRef = useRef([]);
+  const lastPrompt = useRef(null);
   const profileStateRef = useRef(cloneProfileState(initialProfileState));
   const activeControllersRef = useRef(new Set());
   const startPromiseRef = useRef(null);
@@ -503,7 +504,7 @@ export function usePiAgent({
       const mode = options?.mode === 'steer' ? 'steer' : 'prompt';
       setError(null);
 
-      const priorMessages = (Array.isArray(messagesRef.current) ? messagesRef.current : [])
+      const priorMessages = options.retryHistory ?? (Array.isArray(messagesRef.current) ? messagesRef.current : [])
         .filter(
           (msg) =>
             msg &&
@@ -518,6 +519,7 @@ export function usePiAgent({
           createdAt: msg.createdAt,
         }));
       const priorProfileState = cloneProfileState(profileStateRef.current);
+      lastPrompt.current = { message, context, priorMessages };
 
       let activeSessionId = sessionIdRef.current;
       if (!activeSessionId) {
@@ -807,6 +809,7 @@ export function usePiAgent({
     }
     sessionIdRef.current = null;
     messagesRef.current = [];
+    lastPrompt.current = null;
     profileStateRef.current = nextProfile;
     persistDirtyRef.current = false;
 
@@ -847,6 +850,16 @@ export function usePiAgent({
     isStreaming,
     activeTool,
     error,
+    failedPrompt: error && lastPrompt.current?.message,
+    retryPrompt: error && lastPrompt.current ? () => {
+      if (isStreaming || startPromiseRef.current) return;
+      const { message, context, priorMessages } = lastPrompt.current;
+      // Resolve the new model configuration, omitting the unsuccessful turn.
+      sessionIdRef.current = null;
+      setSessionId(null);
+      setMessages(normalizeMessages(priorMessages));
+      return sendMessage(message, context, { retryHistory: priorMessages });
+    } : null,
     startSession,
     sendMessage,
     updateProfileState,

@@ -11,6 +11,8 @@ import useForegroundSync from '@/hooks/useForegroundSync';
 import { getCurrentUserId } from '@/services/userSession';
 import { fixPlannedBlocks, saveDayBudget, updateTaskProgress } from '@/services/scheduleApi';
 import useRollingPlan from './useRollingPlan';
+import useSlotPicker from './useSlotPicker';
+import { choosePlacement, placementOptions, readCalendar, sameSlot, slotLabel, deferProposal } from '../utils/placementOptions';
 import { getCachedView, invalidateCachedView, setCachedView } from '@/utils/viewCache';
 
 import {
@@ -36,7 +38,7 @@ import {
   replaceEventsInState,
   sortEventsByTime,
 } from '../utils/scheduleEventUtils';
-import { findConflict, findOpenSlot, preferenceForDate, roundUpToFiveMinutes, taskMinutes } from '../utils/scheduleSlots';
+import { findConflict, findOpenSlot, preferenceForDate, roundUpToFiveMinutes } from '../utils/scheduleSlots';
 import {
   createScheduleEvent,
   deleteScheduleEvent,
@@ -96,6 +98,7 @@ export default function useScheduleEvents() {
   const searchParams = useSearchParams();
   const dateParam = searchParams?.get('date') ?? null;
   const eventParam = searchParams?.get('event') ?? null;
+  const projectParam = Number(searchParams?.get('project'));
   const { openModal, closeModal } = useModal();
 
   const [currentDate, setCurrentDate] = useState(
@@ -106,10 +109,13 @@ export default function useScheduleEvents() {
   const initialCachedSchedule = getCachedView(dayCacheKey);
   const [events, setEvents] = useState(() => initialCachedSchedule?.events || []);
   const [loading, setLoading] = useState(() => !initialCachedSchedule);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [weekly, setPreference] = useState(null);
   const [placing, setPlacing] = useState(false);
+  const { choose: chooseSlot, dialog: slotDialog } = useSlotPicker();
   const [generating, setGenerating] = useState(false);
   const [placementNotice, setPlacementNotice] = useState('');
+  const [deferred, setDeferred] = useState(null);
   const writing = useRef(false);
   const queuedTask = useRef(null);
   const [error, setError] = useState('');
@@ -222,6 +228,7 @@ export default function useScheduleEvents() {
       const { data, error: requestError } = await fetchDailySchedule(scheduleDate);
       if (sequence !== loadSequence.current) return false;
 
+      setLoadFailed(Boolean(requestError));
       if (requestError) {
         setError(requestError);
         if (!cached && !preserveEvents) {
@@ -254,6 +261,7 @@ export default function useScheduleEvents() {
 
   const busy = placing || generating || Object.keys(mutatingEventIds).length > 0;
   const planning = useRollingPlan({ currentDate, busy, loading, events });
+  const retryPlanning = planning.retry;
   const preference = useMemo(() => planning.plan?.day.preference ?? preferenceForDate(weekly, currentDate),
     [currentDate, planning.plan, weekly]);
   useForegroundSync(
@@ -379,8 +387,9 @@ export default function useScheduleEvents() {
     setPlacing(true);
     setPlacementNotice('');
     setError('');
+    const target = payload.start_time.slice(0, 10);
     const idempotencyKey = payload.source_id
-      ? `task-placement:${dateKey}:${payload.source_type}:${payload.source_id}`
+      ? `task-placement:${target}:${payload.source_type}:${payload.source_id}`
       : undefined;
     try {
       const { data, error: requestError } = await createScheduleEvent(payload, { idempotencyKey });
@@ -388,15 +397,15 @@ export default function useScheduleEvents() {
         if (dateKey === selectedDay.current) setError(requestError);
         return false;
       }
-      invalidateCachedView(dayCacheKey);
+      invalidateCachedView('schedule:u' + getCurrentUserId() + ':' + target);
       if (dateKey === selectedDay.current) {
         ++loadSequence.current;
         const created = { ...payload, ...data, launch_link: data?.launch_link ?? task?.launch_link ?? null };
-        setEvents((current) => mergeEventIntoState(current, created));
+        if (target === dateKey) setEvents((current) => mergeEventIntoState(current, created));
         const period = getPeriodLabel(created);
         setExpandedPeriods((current) => ({ ...current, [period]: true }));
         setSchedulingSummary(null);
-        setPlacementNotice(`已安排「${created.title}」 · ${format(new Date(created.start_time), 'HH:mm')}–${format(new Date(created.end_time), 'HH:mm')}`);
+        setPlacementNotice('已安排「' + created.title + '」 · ' + slotLabel({ start: new Date(created.start_time), end: new Date(created.end_time) }));
         if (!task) setComposerPeriod(null);
       }
       if (task?.id) {
@@ -409,45 +418,56 @@ export default function useScheduleEvents() {
       writing.current = false;
       setPlacing(false);
     }
-  }, [dateKey, dayCacheKey, loading]);
+  }, [dateKey, loading]);
 
-  const previewTaskSlot = useCallback((task, periodLabel) => {
-    const period = PERIODS.includes(periodLabel) ? periodLabel : null;
-    const key = (task.kind || task.source_type || 'task') + ':' + task.id;
+  const previewChoices = useCallback((task, periodLabel) => {
     const plan = planning.plan;
-    return findOpenSlot({
-      date: currentDate, events, preference, period, allowShorter: true,
-      workday: plan?.day.rest ? null : plan?.day,
-      minutes: plan?.remainingByTask.get(key) ?? taskMinutes(task?.estimated_hours, task?.remaining_minutes),
+    if (!plan) return null;
+    return placementOptions(plan.inputs, {
+      task, date: currentDate, now: plan.now, days: plan.days,
+      period: PERIODS.includes(periodLabel) ? periodLabel : null,
     });
-  }, [currentDate, events, preference, planning.plan]);
+  }, [currentDate, planning.plan]);
 
-  const createTaskEvent = useCallback(async (task, periodLabel, acceptedMinutes) => {
-    const slot = previewTaskSlot(task, periodLabel);
-    if (!slot) {
-      setError(`${periodLabel || '当天'}没有剩余空档，请调整工作量或换一天。`);
+  const placeTask = useCallback((task, slot) => createPlacement({
+    user_id: getCurrentUserId(),
+    title: task?.title || '未命名任务',
+    description: task?.description || '',
+    start_time: formatScheduleTime(slot.start),
+    end_time: formatScheduleTime(slot.end),
+    is_flexible: true,
+    source_type: String(task?.kind || task?.source_type || 'task').toLowerCase() === 'subtask' ? 'subtask' : 'task',
+    source_id: task?.id || null,
+    status: 'pending',
+  }, task), [createPlacement]);
+
+  const acceptSuggestion = (task, slot) => {
+    if (busy || loading || loadFailed || planning.refreshing || selectedDay.current !== dateKey) return false;
+    if (!isToday(slot.start) || +slot.start < Date.now() - 60000 || findConflict(events, slot.start, slot.end)) {
+      planning.retry();
+      setError('刚才的空档已变化，正在更新建议。');
       return false;
     }
-    if (slot.shortMinutes && acceptedMinutes !== slot.shortMinutes) {
-      const ok = await confirmWithDialog({
-        title: '先安排一段？',
-        description: `「${task.title}」可以先做 ${slot.shortMinutes} 分钟（${format(slot.start, 'HH:mm')}–${format(slot.end, 'HH:mm')}）。没做完时，可以填写还需多少分钟。`,
-        confirmLabel: '安排这一段', tone: 'default',
-      });
-      if (!ok || selectedDay.current !== dateKey) return false;
+    return placeTask(task, slot);
+  };
+
+  const createTaskEvent = useCallback(async (task, periodLabel, acceptedSlot) => {
+    if (writing.current || loading || selectedDay.current !== dateKey) return false;
+    try {
+      const result = await choosePlacement({
+        task, date: currentDate, title: task.title, period: PERIODS.includes(periodLabel) ? periodLabel : null,
+      }, chooseSlot, acceptedSlot);
+      if (result.canceled || selectedDay.current !== dateKey) return false;
+      if (result.error) throw new Error(result.error);
+      return placeTask(task, result.data);
+    } catch (cause) {
+      if (selectedDay.current === dateKey) {
+        setError(cause.message);
+        retryPlanning();
+      }
+      return false;
     }
-    return createPlacement({
-      user_id: getCurrentUserId(),
-      title: task?.title || '未命名任务',
-      description: task?.description || '',
-      start_time: formatScheduleTime(slot.start),
-      end_time: formatScheduleTime(slot.end),
-      is_flexible: true,
-      source_type: String(task?.kind || task?.source_type || 'task').toLowerCase() === 'subtask' ? 'subtask' : 'task',
-      source_id: task?.id || null,
-      status: 'pending',
-    }, task);
-  }, [confirmWithDialog, createPlacement, dateKey, previewTaskSlot]);
+  }, [loading, placeTask, dateKey, currentDate, chooseSlot, retryPlanning]);
 
   const createCustomEvent = useCallback(async ({ title, description, startTime, endTime, endsAtMidnight }) => {
     const start = buildDateWithTime(currentDate, startTime);
@@ -609,7 +629,82 @@ export default function useScheduleEvents() {
     }
   };
 
-  const handleStatusToggle = async (event, { block, action = 'complete', minutes } = {}) => {
+  const moveLater = async (event, block, undo = null, preview = null) => {
+    if (writing.current || busy || loading) return false;
+    writing.current = true;
+    setPlacing(true);
+    setError('');
+    const original = undo?.original || { start: new Date(block?.start ?? event.start_time), end: new Date(block?.end ?? event.end_time) };
+    const read = async () => {
+      const input = await readCalendar();
+      if (selectedDay.current !== dateKey) return null;
+      if (event) {
+        const current = input.events.find((row) => row.id === event.id);
+        const expected = undo?.slot || original;
+        if (!current || !['pending', 'in_progress'].includes(current.status)
+          || +new Date(current.start_time) !== +expected.start || +new Date(current.end_time) !== +expected.end) {
+          throw new Error('这条日程已变化，请刷新后重试。');
+        }
+      }
+      if (block && !undo) {
+        const current = input.tasks.find((item) => item.id === block.task.id && item.kind === block.task.kind);
+        if (!current || +new Date(current.defer_until || 0) !== +new Date(block.task.defer_until || 0)) {
+          throw new Error('任务安排已变化，请刷新后重试。');
+        }
+      }
+      if (!undo) return deferProposal(input, planning.plan, event, block);
+      if (findConflict(input.events, original.start, original.end, event?.id)) {
+        throw new Error('原时间已被占用，已保留推迟后的安排。');
+      }
+      return original;
+    };
+    try {
+      const slot = await read();
+      if (selectedDay.current !== dateKey) return false;
+      if (!slot) throw new Error('近期没有合适的后续空档，原安排已保留。');
+      if (!undo && (!sameSlot(preview, slot) || !isSameDay(slot.start, currentDate))) {
+        const ok = await confirmWithDialog({ title: '确认改期', description: '将「' + (block?.task.title ?? event.title)
+          + '」移至' + slotLabel(slot) + '？', confirmLabel: '确认改期', tone: 'default' });
+        if (!ok || selectedDay.current !== dateKey) return false;
+        if (!sameSlot(slot, await read())) throw new Error('空档已变化，请重新选择。');
+      }
+      const stamp = formatScheduleTime;
+      if (block) {
+        const result = await updateTaskProgress({
+          source_type: block.task.kind, source_id: block.task.id, start_time: stamp(original.start), end_time: stamp(original.end),
+          ...(undo ? { action: 'undo_defer', expected_defer_until: stamp(undo.slot.start), defer_until: block.task.defer_until || null }
+            : { action: 'defer', defer_until: stamp(slot.start) }),
+        });
+        if (result.error) throw new Error(result.error);
+      } else {
+        const expected = undo?.slot || original;
+        const result = await updateScheduleEvent(event.id, {
+          start_time: stamp(slot.start), end_time: stamp(slot.end),
+          expected_start_time: stamp(expected.start), expected_end_time: stamp(expected.end),
+        });
+        if (result.error) throw new Error(result.error);
+      }
+      for (const time of [original.start, (undo?.slot || slot).start]) {
+        invalidateCachedView('schedule:u' + getCurrentUserId() + ':' + format(time, 'yyyy-MM-dd'));
+      }
+      window.dispatchEvent(new Event(TASK_LIBRARY_REFRESH_EVENT));
+      if (selectedDay.current !== dateKey) return true;
+      const message = '「' + (block?.task.title ?? event.title) + '」' + (undo ? '已恢复到' : '已移至') + slotLabel(slot);
+      setDeferred(undo ? null : { event, block, original, slot, message });
+      setPlacementNotice(message);
+      await refreshSchedule(currentDate, false, { preserveEvents: true });
+      return true;
+    } catch (cause) {
+      setError(cause.message);
+      planning.retry();
+      return false;
+    } finally {
+      writing.current = false;
+      setPlacing(false);
+    }
+  };
+
+  const handleStatusToggle = async (event, { block, action = 'complete', minutes, deferSlot } = {}) => {
     if (writing.current || busy || event?.status === 'canceled' || (!event && !block)) return false;
     const linked = block || (event.source_id && (isTaskEvent(event) || isSubtaskEvent(event)));
     if (event?.status === 'completed') {
@@ -617,15 +712,7 @@ export default function useScheduleEvents() {
       return persistEventUpdate(event, { status: 'pending' }, { refreshTaskLibrary: Boolean(linked) });
     }
     const start = block?.start ?? +new Date(event.start_time);
-    const later = roundUpToFiveMinutes(new Date(Math.max(Date.now(), start) + 30 * 60000));
-    if (action === 'defer' && !block && (!linked || !planning.plan?.enabled)) {
-      const slot = findOpenSlot({
-        date: currentDate, events, preference, after: later, exceptId: event.id,
-        respectWindows: true,
-        minutes: getEventDurationMs(event) / 60000,
-      });
-      return handleReschedule(event, slot);
-    }
+    if (action === 'defer') return moveLater(event, block, null, deferSlot);
     if (!linked) return persistEventUpdate(event, { status: 'completed' });
     const key = block?.key ?? event.id;
     writing.current = true;
@@ -640,7 +727,6 @@ export default function useScheduleEvents() {
           : { event_id: event.id }),
         action,
         ...(action === 'remaining' ? { remaining_minutes: minutes } : {}),
-        ...(action === 'defer' ? { defer_until: formatScheduleTime(later) } : {}),
       });
       if (failure) throw new Error(failure);
       invalidateCachedView(dayCacheKey);
@@ -650,8 +736,7 @@ export default function useScheduleEvents() {
         setPhaseCompletedNotice({ projectId: data.project_id, phaseTitle: data.completed_phase_title || '当前阶段' });
       }
       if (action === 'remaining') setPlacementNotice(planning.plan?.enabled
-        ? `已按剩余 ${minutes} 分钟重新安排。` : `已保存剩余 ${minutes} 分钟，可从任务库重新安排。`);
-      if (action === 'defer') setPlacementNotice(`将在 ${format(later, 'M月d日 HH:mm')} 之后找空档。`);
+        ? `已按剩余 ${minutes} 分钟重新安排。` : `已保存剩余 ${minutes} 分钟。`);
       await refreshSchedule(currentDate, false, { preserveEvents: true });
       return true;
     } catch (problem) {
@@ -817,7 +902,13 @@ export default function useScheduleEvents() {
 
   return {
     busy,
+    acceptSuggestion,
+    previewChoices,
+    slotDialog,
+    loadFailed,
+    retryDay: () => refreshSchedule(currentDate, true),
     requestedEvent: eventParam,
+    requestedProject: Number.isSafeInteger(projectParam) && projectParam > 0 ? projectParam : null,
     planning,
     handleBudgetChange,
     handleFixBlocks,
@@ -825,7 +916,6 @@ export default function useScheduleEvents() {
     composerPeriod,
     createCustomEvent,
     createTaskEvent,
-    previewTaskSlot,
     currentDate,
     error,
     events,
@@ -846,6 +936,8 @@ export default function useScheduleEvents() {
     generating,
     preference,
     placementNotice,
+    undoDefer: deferred && deferred.message === placementNotice
+      ? () => moveLater(deferred.event, deferred.block, deferred) : null,
     dismissPlacementNotice: () => setPlacementNotice(''),
     phaseCompletedNotice,
     dismissPhaseCompletedNotice: () => setPhaseCompletedNotice(null),

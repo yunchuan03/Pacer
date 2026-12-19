@@ -12,6 +12,8 @@ import { StatusBadge } from '@/components/ui/StatusBadge';
 import useForegroundSync from '@/hooks/useForegroundSync';
 import { createProject, deleteProject, getProjects, updateProjectStatus } from '@/services/projectService';
 import { getCurrentUserId } from '@/services/userSession';
+import { createTask } from '@/services/taskService';
+import { pendingLabel } from '@/utils/projectStatus';
 import { triggerHaptic } from '@/services/nativeBridge';
 import MobileBottomSheet from '../components/MobileBottomSheet';
 import SwipeActionRow from '../components/SwipeActionRow';
@@ -20,7 +22,7 @@ import { cn } from '@/utils/cn';
 const STATUS_FILTERS = [
   { key: 'all', label: '全部' },
   { key: 'in_progress', label: '进行中' },
-  { key: 'pending', label: '待开始' },
+  { key: 'pending', label: '待开始 / 已暂停' },
   { key: 'completed', label: '已完成' },
   { key: 'archived', label: '已归档' },
 ];
@@ -49,6 +51,9 @@ export default function MobileProjectsView() {
   const [newDesc, setNewDesc] = useState('');
   const [newPriority, setNewPriority] = useState('medium');
   const [creating, setCreating] = useState(false);
+  const [created, setCreated] = useState(null);
+  const [step, setStep] = useState('');
+  const [formError, setFormError] = useState('');
   const [notice, setNotice] = useState('');
   const [openSwipeId, setOpenSwipeId] = useState(null);
   const [mutatingProjectId, setMutatingProjectId] = useState(null);
@@ -161,7 +166,8 @@ export default function MobileProjectsView() {
     }
     setCreating(true);
     try {
-      await createProject({
+      setFormError('');
+      const project = await createProject({
         user_id: getCurrentUserId(),
         name: trimmed,
         description: newDesc.trim() || undefined,
@@ -172,15 +178,43 @@ export default function MobileProjectsView() {
       setNewName('');
       setNewDesc('');
       setNewPriority('medium');
-      setCreateSheetOpen(false);
-      setNotice(`已创建项目「${trimmed}」`);
+      setCreated(project);
       await loadList({ silent: true });
     } catch (err) {
-      setError(err?.message || '创建项目失败');
+      setFormError(err?.message || '创建项目失败');
     } finally {
       setCreating(false);
     }
   };
+
+  function closeCreator() {
+    if (creating) return;
+    if (created) setNotice('已创建项目「' + created.name + '」');
+    setCreateSheetOpen(false);
+    setFormError('');
+    setCreated(null);
+    setStep('');
+  }
+
+  async function saveFirstStep(event) {
+    event.preventDefault();
+    if (!created?.id || !step.trim() || creating) return;
+    setCreating(true);
+    setFormError('');
+    try {
+      const result = await createTask({ project_id: created.id, title: step.trim(), status: 'pending' });
+      if (result.error || !result.data) throw new Error(result.error || '这一步没有保存，请重试。');
+      setNotice('已为「' + created.name + '」添加「' + step.trim() + '」');
+      setCreated(null);
+      setStep('');
+      setCreateSheetOpen(false);
+      await loadList({ silent: true });
+    } catch (err) {
+      setFormError(err.message);
+    } finally {
+      setCreating(false);
+    }
+  }
 
   return (
     <div className="space-y-4">
@@ -335,7 +369,7 @@ export default function MobileProjectsView() {
                               aria-label={`切换「${project.name}」状态`}
                             >
                               <StatusBadge tone={statusInfo.tone} dot>
-                                {statusInfo.label}
+                                {statusKey === 'pending' ? pendingLabel(project) : statusInfo.label}
                               </StatusBadge>
                             </button>
                             <span>{priorityLabel}</span>
@@ -388,11 +422,19 @@ export default function MobileProjectsView() {
       {/* 快捷新建项目抽屉 */}
       <MobileBottomSheet
         open={createSheetOpen}
-        title="新建项目"
-        subtitle="快速立项，复杂拆解可随时前往灵感助手"
-        onClose={() => setCreateSheetOpen(false)}
+        title={created ? '已创建「' + created.name + '」' : '新建项目'}
+        subtitle={created ? '写下第一步，日程会自动找空档。' : undefined}
+        onClose={closeCreator}
       >
-        <form onSubmit={handleCreateSubmit} className="space-y-3">
+        {formError ? <InlineNotice tone="error">{formError}</InlineNotice> : null}
+        {created ? (
+          <form onSubmit={saveFirstStep} className="space-y-3">
+            <Input aria-label="项目第一步" variant="boxed" placeholder="第一步做什么？" maxLength={255}
+              className="min-h-12" disabled={creating} value={step} onChange={(event) => setStep(event.target.value)} />
+            <Button type="submit" disabled={creating || !step.trim()} className="min-h-12 w-full">保存第一步</Button>
+            <Button type="button" variant="ghost" disabled={creating} className="min-h-12 w-full" onClick={closeCreator}>稍后再写</Button>
+          </form>
+        ) : <form onSubmit={handleCreateSubmit} className="space-y-3">
           <div className="space-y-1">
             <label htmlFor="mobile-project-name" className="text-xs font-medium text-ink">
               项目名称
@@ -452,7 +494,7 @@ export default function MobileProjectsView() {
           >
             {creating ? '正在创建…' : '创建项目'}
           </Button>
-        </form>
+        </form>}
       </MobileBottomSheet>
     </div>
   );

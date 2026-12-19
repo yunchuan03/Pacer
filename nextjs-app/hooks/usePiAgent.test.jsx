@@ -27,6 +27,25 @@ describe('usePiAgent', () => {
     setStoredPasscode('');
   });
 
+  it('keeps a failed prompt for an explicit retry with refreshed model settings', async () => {
+    const session = { ok: true, json: async () => ({ sessionId: 's1', messages: [] }) };
+    const request = vi.fn().mockResolvedValueOnce(session)
+      .mockResolvedValueOnce({ ok: false, status: 400, json: async () => ({ error: '请先配置模型' }) })
+      .mockResolvedValueOnce(session)
+      .mockResolvedValueOnce({ ok: true, body: createSseStreamFromChunks([]) });
+    global.fetch = request;
+    const { result } = renderHook(() => usePiAgent({ profileId: 'plan-clarifier' }));
+    await act(async () => { await result.current.sendMessage('帮我想第一步', { goal: '学画画' }); });
+    expect(result.current.failedPrompt).toBe('帮我想第一步');
+    expect(request).toHaveBeenCalledTimes(2);
+    await act(async () => { await result.current.retryPrompt(); });
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(JSON.parse(request.mock.calls[2][1].body).initialMessages).toBeUndefined();
+    expect(JSON.parse(request.mock.calls[3][1].body)).toMatchObject({ message: '帮我想第一步', context: { goal: '学画画' } });
+    expect(result.current.messages.filter((item) => item.role === 'user')).toHaveLength(1);
+    expect(result.current.retryPrompt).toBeNull();
+  });
+
   it('startSession 调用 POST /api/pi/sessions 并初始化状态', async () => {
     const snapshot = {
       sessionId: 'sess-1',

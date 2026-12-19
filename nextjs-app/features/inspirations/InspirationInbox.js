@@ -12,10 +12,11 @@ import { getConfiguredUserId, getDeviceWorkspaceTransport } from '@/services/htt
 import { captureInspirationFragment, organizeInboxFragments } from '@/services/inspirationService';
 import { aiDraftKeys } from '@/utils/aiDraftStore';
 import InspirationRecords from './InspirationRecords';
+import ModelRecovery from '@/components/ai/ModelRecovery';
 
 const OfflineInspiration = registerPlugin('OfflineInspiration');
 
-export default function InspirationInbox({ actions, onOrganizeInbox } = {}) {
+export default function InspirationInbox({ actions, onOrganizeInbox, modelSettings } = {}) {
   const setRightSidebarContent = useOptionalLayout()?.setRightSidebarContent;
   const { value, setValue, clear } = usePersistedDraft(
     aiDraftKeys.inspirationCaptureDraft(getConfiguredUserId()), { syncCloud: false }
@@ -115,7 +116,7 @@ export default function InspirationInbox({ actions, onOrganizeInbox } = {}) {
         )}
       />
 
-      {organizeError ? <InlineNotice tone="error">{organizeError}</InlineNotice> : null}
+      <ModelRecovery error={organizeError} retry={organizeInbox} settings={modelSettings} />
       {organizeNotice ? <p role="status" className="text-sm text-moss">{organizeNotice}</p> : null}
 
       <form onSubmit={capture} className="space-y-3 rounded-xl border border-rule bg-paper-muted/30 p-4 md:p-5">

@@ -7,9 +7,11 @@ import { FiCalendar } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
 import { getScheduleEventPath, getValidDate, toTimeInputValue } from '../utils/scheduleEventUtils';
 import { quickScheduleTaskForToday } from '../utils/scheduleTaskQuickAdd';
+import useSlotPicker from '../hooks/useSlotPicker';
 
 export default function TaskScheduleControl({ task, mobile = false, canSchedule = true, onRefresh }) {
   const [saving, setSaving] = useState(false);
+  const picker = useSlotPicker();
   const [error, setError] = useState('');
   const placement = task.next_schedule;
   const start = getValidDate(placement?.start_time);
@@ -18,7 +20,8 @@ export default function TaskScheduleControl({ task, mobile = false, canSchedule 
     setSaving(true);
     setError('');
     try {
-      const { error: requestError } = await quickScheduleTaskForToday(task);
+      const { error: requestError, canceled } = await quickScheduleTaskForToday(task, { choose: picker.choose });
+      if (canceled) return;
       await onRefresh?.();
       if (requestError) setError(requestError);
     } finally {
@@ -45,6 +48,7 @@ export default function TaskScheduleControl({ task, mobile = false, canSchedule 
   }
   return (
     <span className="inline-flex flex-wrap items-center gap-2">
+      {picker.dialog}
       <Button
         type="button"
         size="sm"

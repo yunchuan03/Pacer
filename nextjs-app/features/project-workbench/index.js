@@ -17,14 +17,14 @@ const FILTER_OPTIONS = [
   { value: 'all', label: '全部' },
   { value: 'in_progress', label: '进行中' },
   { value: 'completed', label: '已完成' },
-  { value: 'pending', label: '挂起' },
+  { value: 'pending', label: '待开始 / 已暂停' },
   { value: 'archived', label: '已归档' },
 ];
 
 const EMPTY_MESSAGE_MAP = {
   in_progress: '您还没有进行中的项目',
   completed: '您还没有已完成的项目',
-  pending: '您还没有处于挂起中的项目',
+  pending: '暂无待开始或已暂停的项目',
   archived: '您还没有已归档的项目',
   all: '没有找到匹配的项目',
 };

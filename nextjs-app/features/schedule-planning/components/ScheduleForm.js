@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import { format, isToday, startOfDay } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
@@ -18,6 +18,7 @@ import { AgendaFilters } from './AgendaControls';
 import AgendaList from './AgendaList';
 import DayTimeline from './DayTimeline';
 import ScheduleQuickAdd from './ScheduleQuickAdd';
+import ScheduleSuggestion from './ScheduleSuggestion';
 import RollingPlan from './RollingPlan';
 import DateNavigator from './DateNavigator';
 import MobileTodayFocusBar from './MobileTodayFocusBar';
@@ -59,8 +60,11 @@ export default function ScheduleForm({ mobile = false }) {
     phaseCompletedNotice, placementNotice, schedulingSummary, generating,
   } = schedule;
   const { agenda, filter, setFilter, groups, now } = useDayAgenda(events, currentDate, preference);
-  const [view, setView] = useState(() => requestedEvent || !isToday(currentDate) ? 'day' : 'focus');
+  const requestedProject = !requestedEvent ? schedule.requestedProject : null;
+  const [destination, setDestination] = useState(requestedProject);
+  const [view, setView] = useState(() => requestedEvent || !isToday(currentDate) ? 'day' : requestedProject ? 'plan' : 'focus');
   const [adding, setAdding] = useState(false);
+  const draft = useState('');
   const [editing, setEditing] = useState(false);
   const [selected, setSelected] = useState(requestedEvent);
   const [library, setLibrary] = useState(false);
@@ -78,11 +82,24 @@ export default function ScheduleForm({ mobile = false }) {
   const fixLabel = !fixable && planning?.plan?.day.pendingHabit ? '添加习惯'
     : fixable && suggestions > fixable ? (fixable === 1 ? '固定第一段' : '固定每项首段') : '固定当天安排';
 
+  const returnToSchedule = useCallback(() => {
+    setLibrary(false);
+    setPicker(false);
+    setAdding(false);
+    setEditing(false);
+    setFilter('all');
+    setSelected(null);
+    setView(showFocus ? 'focus' : 'day');
+  }, [setFilter, showFocus]);
   useEffect(() => {
     if (!library || !setSidebar) return;
-    setSidebar({ component: TaskLibraryPane });
+    setSidebar({ component: TaskLibraryPane, props: { onReturn: returnToSchedule } });
     return () => setSidebar(null);
-  }, [library, setSidebar]);
+  }, [library, setSidebar, returnToSchedule]);
+  useEffect(() => {
+    setDestination(requestedProject);
+    if (requestedProject) setView('plan');
+  }, [requestedProject]);
   useEffect(() => {
     if (requestedEvent) {
       setSelected(requestedEvent);
@@ -95,6 +112,7 @@ export default function ScheduleForm({ mobile = false }) {
     schedule.dismissPlacementNotice?.();
   };
   const switchView = (next) => {
+    if (next !== 'plan') setDestination(null);
     setView(next);
     setEditing(false);
     setLibrary(false);
@@ -104,6 +122,7 @@ export default function ScheduleForm({ mobile = false }) {
   };
   const changeDate = (date) => {
     if (format(date, 'yyyy-MM-dd') === dayKey) return;
+    setDestination(null);
     if (mode !== 'plan' || date < startOfDay(now)) {
       setView(isToday(date) && !editing ? 'focus' : 'day');
     }
@@ -128,7 +147,10 @@ export default function ScheduleForm({ mobile = false }) {
   };
   const onEdit = async (event, updates, date) => {
     const saved = await schedule.handleEditEvent(event, updates, date);
-    if (saved) setNotice(date === dayKey ? '日程已保存。' : '日程已改期至 ' + date + '。');
+    if (saved) {
+      schedule.dismissPlacementNotice?.();
+      setNotice(date === dayKey ? '日程已保存。' : '日程已改期至 ' + date + '。');
+    }
     return saved;
   };
   const modes = [
@@ -136,6 +158,18 @@ export default function ScheduleForm({ mobile = false }) {
     ['day', '全天'],
     ...(!agenda.past ? [['plan', '规划']] : []),
   ];
+  const follow = (route) => { planning.chooseRoute(route); switchView('focus'); };
+  const quickAdd = {
+    draft, currentDate, events, preference, now, disabled: loading || busy,
+    onCreate: schedule.createCustomEvent,
+    onDateChange: (date) => { setAdding(true); changeDate(date); },
+    onCreated: () => { setAdding(false); setFilter('all'); },
+  };
+  const suggestion = showFocus ? (
+    <ScheduleSuggestion schedule={schedule} agenda={agenda} mobile={mobile} adding={adding} quickAdd={quickAdd}
+      onFocus={() => switchView('focus')} onFollow={follow} onRoutes={mode === 'plan' ? null : () => switchView('plan')}
+      onDateChange={(date) => { changeDate(date); switchView('day'); }} />
+  ) : null;
 
   return (
     <div className={cn('mx-auto w-full min-w-0', editing ? 'max-w-4xl' : 'max-w-3xl')}>
@@ -168,9 +202,7 @@ export default function ScheduleForm({ mobile = false }) {
 
       {adding ? (
         <div className="border-b border-rule pt-4">
-          <ScheduleQuickAdd autoFocus currentDate={currentDate} events={events} preference={preference} now={now}
-            onCreate={schedule.createCustomEvent} onDateChange={changeDate} disabled={loading || busy}
-            onCreated={() => { setAdding(false); setFilter('all'); }} />
+          <ScheduleQuickAdd autoFocus {...quickAdd} />
           {!agenda.past ? <Button type="button" size="sm" variant="ghost" className="min-h-11 px-1" onClick={openTasks}>
             从任务库添加
           </Button> : <div className="h-4" />}
@@ -185,7 +217,9 @@ export default function ScheduleForm({ mobile = false }) {
       ) : null}
       {error && !picker ? <InlineNotice tone="error" onDismiss={clearError}>{error}</InlineNotice> : null}
       {notice || placementNotice ? (
-        <InlineNotice tone="success" onDismiss={clearNotice}>{notice || placementNotice}</InlineNotice>
+        <InlineNotice tone="success" onDismiss={clearNotice} action={schedule.undoDefer
+          ? <Button type="button" variant="ghost" className="min-h-12" disabled={busy} onClick={schedule.undoDefer}>撤销推迟</Button>
+          : null}>{placementNotice || notice}</InlineNotice>
       ) : null}
 
       {loading ? <LoadingSpinner label="正在加载日程..." className="min-h-[180px]" /> : mode === 'focus' ? (
@@ -193,14 +227,21 @@ export default function ScheduleForm({ mobile = false }) {
           onStatusToggle={schedule.handleStatusToggle} onRoutes={() => switchView('plan')}
           isEventMutating={schedule.isEventMutating}
           disabled={busy || planning?.refreshing}
-          onAdd={() => setAdding(true)} onIssues={() => { switchView('day'); setFilter('issues'); }}
+          emptyState={suggestion} onIssues={() => { switchView('day'); setFilter('issues'); }}
           onReveal={(item) => reveal(item.block ? item.block.key + ':' + item.start : item.event.id)} />
       ) : mode === 'plan' ? (
         <div className="space-y-4 pt-4">
-          <RollingPlan key={dayKey} planning={planning} disabled={busy}
+          <RollingPlan key={dayKey + ':' + destination} planning={planning} disabled={busy} initialProject={destination}
+            onViewDay={(date) => { changeDate(date); switchView('day'); }}
+            onSchedule={async (task, slot) => {
+              if (await schedule.createTaskEvent(task, null, slot)) {
+                changeDate(slot.start);
+                switchView('day');
+              }
+            }}
             onDateChange={changeDate} onBudgetChange={schedule.handleBudgetChange}
             onRelease={schedule.handleDeleteEvent} onFix={schedule.handleFixBlocks}
-            onFollow={(route) => { planning.chooseRoute(route); switchView('focus'); }}>
+            onFollow={follow} emptyState={!agenda.open.length ? suggestion : null}>
             <div className="flex flex-wrap gap-2">
               <Button type="button" className="min-h-11 flex-1 whitespace-nowrap" disabled={busy || planning?.refreshing || cannotFix}
                 onClick={() => { clearNotice(); void schedule.handleGenerateDaily(); }}>
@@ -231,7 +272,7 @@ export default function ScheduleForm({ mobile = false }) {
             </div>
           ) : null}
           {editing ? <PeriodEditor schedule={schedule} agenda={agenda} groups={groups} filter={filter} /> : (
-            <AgendaList agenda={agenda} schedule={schedule} filter={filter} selected={selected} onSelect={setSelected}
+            <AgendaList agenda={agenda} schedule={schedule} filter={filter} selected={selected} onSelect={setSelected} emptyState={suggestion}
               onEdit={onEdit} mobile={mobile} onPlan={() => switchView('plan')} />
           )}
           {!mobile ? (
@@ -247,11 +288,12 @@ export default function ScheduleForm({ mobile = false }) {
           <ScheduleWorkRecords events={events} />
         </div>
       )}
-      {picker ? <ScheduleTaskPicker schedule={schedule} onClose={() => setPicker(false)} onAdded={(task) => {
+      {schedule.slotDialog}
+      {picker ? <ScheduleTaskPicker schedule={schedule} onClose={() => setPicker(false)} onReturn={returnToSchedule} onAdded={(task, time) => {
         setPicker(false);
         setAdding(false);
         setFilter('all');
-        setNotice('「' + task.title + '」已在日程中');
+        setNotice(time ? '已安排「' + task.title + '」 · ' + time : '「' + task.title + '」已在日程中');
       }} /> : null}
     </div>
   );

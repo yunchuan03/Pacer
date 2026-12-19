@@ -25,7 +25,7 @@ import {
   updateProject,
   updateProjectStatus,
 } from '@/services/projectService';
-import { deleteTask, getTasks, updateTask } from '@/services/taskService';
+import { createTask, deleteTask, getTasks, updateTask } from '@/services/taskService';
 import {
   getDailySchedule,
   updateTaskProgress,
@@ -596,6 +596,7 @@ describe('Independent Mobile UI (/m/*)', () => {
     expect(screen.getByText('移动版升级')).toBeInTheDocument();
     expect(screen.queryByText('旧归档项目')).not.toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole('tab', { name: '已完成' }));
     fireEvent.click(screen.getByRole('button', { name: '新建' }));
     fireEvent.change(screen.getByLabelText('项目名称'), { target: { value: '新测试项目' } });
     fireEvent.click(screen.getByRole('button', { name: '创建项目' }));
@@ -605,6 +606,10 @@ describe('Independent Mobile UI (/m/*)', () => {
         expect.objectContaining({ name: '新测试项目', status: 'in_progress' })
       );
     });
+    fireEvent.change(await screen.findByLabelText('项目第一步'), { target: { value: '整理资料' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存第一步' }));
+    await waitFor(() => expect(createTask).toHaveBeenCalledWith(expect.objectContaining({ project_id: 3, title: '整理资料' })));
+    expect(createProject).toHaveBeenCalledTimes(1);
   });
 
   it('MobileProjectsView hides archived from all, supports left-swipe archive/restore and delete confirm', async () => {
@@ -652,7 +657,7 @@ describe('Independent Mobile UI (/m/*)', () => {
   });
 
   it('MobileProjectDetailView reveals one left-swipe delete action and refreshes after confirmation', async () => {
-    getProject.mockResolvedValue({ data: { id: 1, name: '整理资料' }, error: null });
+    getProject.mockResolvedValue({ data: { id: 1, name: '整理资料', status: 'in_progress' }, error: null });
     const first = { id: 11, title: '列提纲' };
     const second = { id: 12, title: '校对资料' };
     getTasks.mockResolvedValueOnce([first, second]).mockResolvedValue([first]);
@@ -660,6 +665,7 @@ describe('Independent Mobile UI (/m/*)', () => {
     render(<MobileProjectDetailView />);
 
     const firstCard = await screen.findByRole('button', { name: '编辑任务「列提纲」' });
+    expect(screen.getByRole('link', { name: '查看今日路线' })).toHaveAttribute('href', '/m?project=1');
     const secondCard = screen.getByRole('button', { name: '编辑任务「校对资料」' });
     const swipe = (card, endX) => {
       fireEvent.touchStart(card, { touches: [{ clientX: 160, clientY: 100 }] });
@@ -761,6 +767,17 @@ describe('Independent Mobile UI (/m/*)', () => {
       end_date: '2026-12-15',
     });
     expect(screen.queryByRole('dialog', { name: '编辑项目信息' })).not.toBeInTheDocument();
+  });
+
+  it('shows the upcoming outline directly in an empty mobile project', async () => {
+    getProject.mockResolvedValue({ data: { id: 1, name: '设计手册', status: 'in_progress',
+      phases: [{ id: 10, order: 1, title: '画封面', is_expanded: false, status: 'outline', total_tasks: 0 }] } });
+    getTasks.mockResolvedValue({ tasks: [] });
+    render(<MobileProjectDetailView />);
+    expect(await screen.findByText('下一阶段 · 画封面')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: '展开阶段任务' }));
+    expect(screen.getByRole('button', { name: 'AI 展开本阶段任务' })).toBeVisible();
+    expect(expandProjectPhase).not.toHaveBeenCalled();
   });
 
   it('MobileProjectDetailView guides into next phase and supports expanding and adding phases', async () => {

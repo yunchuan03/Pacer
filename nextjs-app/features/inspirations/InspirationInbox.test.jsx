@@ -11,7 +11,9 @@ import {
   updateInspirationFragment,
 } from '@/services/inspirationService';
 import InspirationInbox from './InspirationInbox';
+import { createScheduleEvent, getPlanningInputs } from '@/services/scheduleApi';
 
+vi.mock('@/services/scheduleApi', () => ({ createScheduleEvent: vi.fn(), getPlanningInputs: vi.fn() }));
 vi.mock('@/hooks/useForegroundSync', () => ({ default: vi.fn() }));
 vi.mock('@/services/inspirationService', () => ({
   captureInspirationFragment: vi.fn(),
@@ -32,6 +34,27 @@ function swipe(card, dx = -110, dy = 0, cancel = false) {
   if (cancel) fireEvent.touchCancel(card);
   else fireEvent.touchEnd(card);
 }
+
+it('previews a dated fragment locally and retains it on confirmation', async () => {
+  const item = { id: 48, content: '明天下午三点交样稿', created_at: '2031-06-07T10:00:00' };
+  getInspirationFragments.mockResolvedValue({ data: { items: [item] } });
+  getPlanningInputs.mockResolvedValue({ data: { daily_preferences: [], tasks: [], events: [] } });
+  createScheduleEvent.mockImplementation(async (data) => ({ data }));
+  render(<InspirationInbox />);
+  fireEvent.click(await screen.findByRole('button', { name: /加入日程「明天/ }));
+  expect(await screen.findByLabelText('日程标题')).toHaveValue('交样稿');
+  expect(screen.getByLabelText('日程开始时间')).toHaveValue('2031-06-08T15:00');
+  expect(createScheduleEvent).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText('日程标题'), { target: { value: '交画册样稿' } });
+  fireEvent.click(screen.getByRole('button', { name: '确认加入' }));
+  expect(await screen.findByText('已安排在 6月8日 15:00')).toBeVisible();
+  expect(createScheduleEvent).toHaveBeenCalledWith(expect.objectContaining({
+    title: '交画册样稿', start_time: '2031-06-08T15:00:00', end_time: '2031-06-08T15:30:00',
+  }), { idempotencyKey: 'inspiration:48' });
+  expect(screen.getByText(item.content)).toBeVisible();
+  expect(organizeInboxFragments).not.toHaveBeenCalled();
+  expect(deleteInspirationFragment).not.toHaveBeenCalled();
+});
 
 it('shows saved fragments in the desktop sidebar and refreshes it after capture', async () => {
   const fragment = { id: 1, content: '做一个会归档问题的读书笔记', tags: [] };
@@ -254,6 +277,23 @@ it('内联「AI 整理」失败时用 InlineNotice 展示明确错误', async ()
   ).toBeInTheDocument();
   // 失败不刷新列表
   expect(getInspirationFragments).toHaveBeenCalledTimes(1);
+});
+
+it('keeps the draft in place and waits for explicit retry after returning from settings', async () => {
+  getInspirationFragments.mockResolvedValue({ data: { items: [] } });
+  const organize = vi.fn().mockRejectedValueOnce(new Error('请先完成模型配置')).mockResolvedValueOnce('整理完成');
+  render(<InspirationInbox onOrganizeInbox={organize} modelSettings={<p>设备配置</p>} />);
+  const draft = screen.getAllByRole('textbox')[0];
+  fireEvent.change(draft, { target: { value: '还没有提交的正文' } });
+  fireEvent.click(screen.getByRole('button', { name: 'AI 整理' }));
+  fireEvent.click(await screen.findByRole('button', { name: '去配置' }));
+  expect(screen.getByText('设备配置')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: '返回原处' }));
+  expect(organize).toHaveBeenCalledTimes(1);
+  expect(draft).toHaveValue('还没有提交的正文');
+  fireEvent.click(screen.getByRole('button', { name: '重试' }));
+  expect(await screen.findByText('整理完成')).toBeVisible();
+  expect(organize).toHaveBeenCalledTimes(2);
 });
 
 it('离线 Android 注入 onOrganizeInbox 时直接执行回调并刷新列表', async () => {

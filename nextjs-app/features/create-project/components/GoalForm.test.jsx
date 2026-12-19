@@ -46,6 +46,22 @@ describe('GoalForm', () => {
     vi.useRealTimers();
   });
 
+  it('can clarify an undated goal and only sets the estimate when accepted', () => {
+    const agent = createDefaultAgentState();
+    usePiAgent.mockReturnValue(agent);
+    render(<GoalForm generatePlan={vi.fn()} loading={false} />);
+    fireEvent.change(screen.getByLabelText('目标'), { target: { value: '完成 10 小时课程' } });
+    expect(screen.getByRole('button', { name: /采用建议 · 3月6日/ })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: '暂不确定' }));
+    expect(agent.sendMessage).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '开始需求对话' }));
+    expect(agent.sendMessage).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ endDate: '' }));
+    expect(screen.getByRole('button', { name: '直接生成计划' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '估算日期' }));
+    fireEvent.click(screen.getByRole('button', { name: /采用建议/ }));
+    expect(screen.getByLabelText('目标完成日期')).toHaveValue('2026-03-06');
+  });
+
   it('unlocks direct plan submission as soon as goal and endDate are filled without forcing chat', () => {
     const generatePlan = vi.fn();
     const agentState = createDefaultAgentState();
@@ -59,7 +75,7 @@ describe('GoalForm', () => {
     fireEvent.click(screen.getByRole('button', { name: '开始需求对话' }));
     expect(agentState.sendMessage).not.toHaveBeenCalled();
     expect(
-      screen.getByText('请先填写「目标」和「目标完成日期」，再开始需求对话。')
+      screen.getByText('写下目标就可以开始需求对话。')
     ).toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText('目标'), {

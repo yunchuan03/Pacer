@@ -3,12 +3,12 @@ import { FiTrash2 } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Textarea } from '@/components/ui/input';
-import { InlineNotice } from '@/components/ui/InlineNotice';
+import ModelRecovery, { ModelSetup } from '@/components/ai/ModelRecovery';
 import usePersistedDraft from '@/hooks/usePersistedDraft';
 import { aiDraftKeys, clearAiJson, compactConversationSnapshot, readAiJson, writeAiJson } from '@/utils/aiDraftStore';
 import { ORGANIZE_RECENT_PROMPT, organizeRecentInspirations, runInspirationAssistant } from './deviceInspirationAssistant';
 import { DeviceModel } from './deviceModel';
-import Link from './navigation';
+import DeviceModelSettings from './DeviceModelSettings';
 
 const HISTORY_KEY = aiDraftKeys.conversation('device-idea-triage', 1);
 
@@ -24,6 +24,7 @@ export default function DeviceInspirationChat({ active }) {
   const [confirmClear, setConfirmClear] = useState(false);
   const [error, setError] = useState('');
   const sending = useRef(false);
+  const [failed, setFailed] = useState(null);
   const scrollbox = useRef(null);
 
   useEffect(() => {
@@ -54,6 +55,7 @@ export default function DeviceInspirationChat({ active }) {
 
   function clearHistory() {
     if (sending.current) return;
+    setFailed(null);
     setConfirmClear(false);
     if (!clearAiJson(HISTORY_KEY)) {
       setError('无法清空本机聊天记录，请重试。');
@@ -68,6 +70,7 @@ export default function DeviceInspirationChat({ active }) {
     if (!configured || sending.current || !content) return;
     sending.current = true;
     setBusy(true);
+    setFailed(null);
     setError('');
     if (!organizeRecent) clear();
     const history = persist([...messages, newMessage('user', content)]);
@@ -75,6 +78,7 @@ export default function DeviceInspirationChat({ active }) {
       const reply = organizeRecent ? await organizeRecentInspirations() : await runInspirationAssistant(history);
       persist([...history, newMessage('assistant', reply)]);
     } catch (cause) {
+      setFailed({ organizeRecent });
       setError(cause.message || 'AI 整理未完成，请稍后重试');
       persist(messages);
       if (!organizeRecent) setValue(text);
@@ -113,7 +117,8 @@ export default function DeviceInspirationChat({ active }) {
       {configured === false ? (
         <div className="space-y-2 rounded-xl border border-rule bg-paper-muted/40 p-4">
           <p className="text-sm text-ink">先填写模型 API 地址、模型 ID 和 API Key，就可以在手机上使用 AI 整理。</p>
-          <Link href="/m/settings" className="inline-flex min-h-11 items-center text-sm text-ink underline">打开模型配置</Link>
+          <ModelSetup label="打开模型配置" settings={<DeviceModelSettings />}
+            onReturn={() => DeviceModel.read().then(({ hasKey }) => setConfigured(hasKey)).catch(() => setConfigured(false))} />
         </div>
       ) : null}
       <div ref={scrollbox} className="min-h-0 flex-1 space-y-3 overflow-y-auto py-2" role="log" aria-label="灵感对话">
@@ -127,7 +132,8 @@ export default function DeviceInspirationChat({ active }) {
         ))}
         {busy ? <p className="text-sm text-ink-muted">正在请求模型服务…</p> : null}
       </div>
-      {error ? <InlineNotice tone="error">{error}</InlineNotice> : null}
+      <ModelRecovery error={error} settings={<DeviceModelSettings />} retry={failed && (() =>
+        send(failed.organizeRecent ? ORGANIZE_RECENT_PROMPT : value, failed))} />
       {configured ? (
         <form className="flex shrink-0 items-end gap-2" onSubmit={(event) => {
           event.preventDefault();

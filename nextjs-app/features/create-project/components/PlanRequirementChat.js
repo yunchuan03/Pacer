@@ -1,5 +1,7 @@
 'use client';
 
+import ModelRecovery from '@/components/ai/ModelRecovery';
+
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/input';
@@ -47,6 +49,8 @@ export default function PlanRequirementChat({
   isStreaming = false,
   activeTool = null,
   error = null,
+  retryPrompt,
+  failedPrompt,
   canStartChat = false,
   validationHint = null,
   hasAssistantReply = false,
@@ -130,11 +134,7 @@ export default function PlanRequirementChat({
         </InlineNotice>
       ) : null}
 
-      {error ? (
-        <InlineNotice tone="error" className="text-xs">
-          {error}
-        </InlineNotice>
-      ) : null}
+      <ModelRecovery error={error} prompt={failedPrompt} retry={retryPrompt} className="text-xs" />
 
       <div className="w-full min-w-0 space-y-3 rounded-lg border border-rule bg-paper-muted/30 p-3.5">
         {safeMessages.length === 0 ? (

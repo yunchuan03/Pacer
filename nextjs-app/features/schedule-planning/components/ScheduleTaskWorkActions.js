@@ -1,17 +1,21 @@
 'use client';
 
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
+import { deferProposal } from '../utils/placementOptions';
+import { finishTime } from '../utils/taskForecast';
 import { FiCheck } from 'react-icons/fi';
 import { Button } from '@/components/ui/button';
 import { triggerHaptic } from '@/services/nativeBridge';
 import { isTaskEvent, isSubtaskEvent } from '../utils/scheduleEventUtils';
 
-export default function ScheduleTaskWorkActions({ event, block, disabled, focus = false, onStatusToggle }) {
+export default function ScheduleTaskWorkActions({ event, block, plan, disabled, focus = false, onStatusToggle }) {
   const [editing, setEditing] = useState(false);
+  const deferSlot = useMemo(() => plan?.inputs && (event || block)
+    ? deferProposal(plan.inputs, plan, event, block, plan.now) : null, [plan, event, block]);
   const [minutes, setMinutes] = useState('');
   const linked = block || (event?.source_id && (isTaskEvent(event) || isSubtaskEvent(event)));
   const act = async (action, remaining) => {
-    const saved = await onStatusToggle(event, { block, action, minutes: remaining });
+    const saved = await onStatusToggle(event, { block, action, minutes: remaining, ...(action === 'defer' && deferSlot ? { deferSlot } : {}) });
     if (saved !== false) {
       setEditing(false);
       if (focus && action === 'complete') void triggerHaptic('success');
@@ -44,7 +48,7 @@ export default function ScheduleTaskWorkActions({ event, block, disabled, focus 
         onClick={() => act('complete')}><FiCheck aria-hidden="true" />完成</Button>
       <div className="flex items-center gap-1">
         <Button type="button" variant="ghost" className="min-h-11 px-2.5 text-sm text-ink-body" disabled={disabled}
-          onClick={() => act('defer')}>稍后处理</Button>
+          onClick={() => act('defer')}>{deferSlot ? '推至' + finishTime(deferSlot.start, plan.now) : '稍后处理'}</Button>
         {linked ? <Button type="button" variant="ghost" className="min-h-11 px-2.5 text-sm text-ink-body"
           disabled={disabled} onClick={() => setEditing(true)}>没做完</Button> : null}
       </div>

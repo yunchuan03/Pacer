@@ -145,6 +145,16 @@ export function getIdeaCandidateCreationKey(project) {
   return `idea:${JSON.stringify([getIdeaCandidateKey(project), project?.title, project?.goal])}`;
 }
 
+export function recordTodoPlacement(state, key, remaining) {
+  if (remaining > 0) {
+    const looseTodos = (state.looseTodos || []).map((todo, index) =>
+      getIdeaTodoKey(todo, index) === key ? { ...todo, estimatedMinutes: remaining } : todo);
+    return { ...state, looseTodos };
+  }
+  const keys = state.scheduledTodoKeys || [];
+  return keys.includes(key) ? state : { ...state, scheduledTodoKeys: [...keys, key] };
+}
+
 export function getIdeaTodoKey(todo, fallbackIndex = 0) {
   if (!todo || typeof todo !== 'object') {
     return `todo_${fallbackIndex + 1}`;

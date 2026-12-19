@@ -11,13 +11,12 @@ import MobileBottomSheet from '@/features/mobile/components/MobileBottomSheet';
 import { cn } from '@/utils/cn';
 import { PERIODS } from '../constants';
 import useUnscheduledTasks from '../hooks/useUnscheduledTasks';
-import { findOpenSlot, taskMinutes } from '../utils/scheduleSlots';
-import { toTimeInputValue } from '../utils/scheduleEventUtils';
 import { flattenSchedulableItems } from '../utils/scheduleTaskQuickAdd';
+import { slotLabel } from '../utils/placementOptions';
 
-export default function ScheduleTaskPicker({ schedule, onClose, onAdded }) {
-  const { createTaskEvent, currentDate, events, preference, error, previewTaskSlot } = schedule;
-  const { tasks: unscheduledTasks, loading: tasksLoading } = useUnscheduledTasks();
+export default function ScheduleTaskPicker({ schedule, onClose, onReturn, onAdded }) {
+  const { createTaskEvent, currentDate, error } = schedule;
+  const { tasks: unscheduledTasks, loading: tasksLoading, error: loadError, refetch } = useUnscheduledTasks();
   const schedulableItems = useMemo(() => flattenSchedulableItems(unscheduledTasks), [unscheduledTasks]);
   const [query, setQuery] = useState('');
   const [selectedPeriod, setSelectedPeriod] = useState(null);
@@ -25,15 +24,12 @@ export default function ScheduleTaskPicker({ schedule, onClose, onAdded }) {
   const visibleTasks = schedulableItems.filter((task) =>
     [task.title, task.project_name, task.parent_title].some((part) => part?.toLowerCase().includes(query.trim().toLowerCase()))
   );
-  const taskSlot = previewTaskSlot || ((item, period = null) => findOpenSlot({
-    date: currentDate, events, preference, period, minutes: taskMinutes(item.estimated_hours, item.remaining_minutes),
-  }));
 
-  const handlePickUnscheduledTask = async (task, targetPeriod, acceptedMinutes) => {
+  const handlePickUnscheduledTask = async (task, targetPeriod, acceptedSlot) => {
     if (addingTaskId) return;
     setAddingTaskId((task.kind || 'task') + ':' + task.id);
     try {
-      if (await createTaskEvent(task, targetPeriod, acceptedMinutes)) onAdded(task);
+      if (await createTaskEvent(task, targetPeriod, acceptedSlot)) onAdded(task, acceptedSlot && slotLabel(acceptedSlot));
     } finally {
       setAddingTaskId(null);
     }
@@ -70,21 +66,27 @@ export default function ScheduleTaskPicker({ schedule, onClose, onAdded }) {
 
         {tasksLoading ? (
           <LoadingSpinner label="正在加载待排任务..." className="min-h-[120px]" />
+        ) : loadError ? (
+          <InlineNotice tone="error" action={<Button type="button" variant="ghost" className="min-h-12" onClick={refetch}>重试</Button>}>
+            暂时读不到待排任务。
+          </InlineNotice>
         ) : schedulableItems.length === 0 ? (
           <div className="space-y-2 rounded-xl border border-dashed border-rule px-4 py-6 text-center text-xs text-ink-muted">
             <p>当前没有待安排的项目任务。</p>
-            <p>请确认项目处于「进行中」状态，或前往项目详情展开下一阶段。</p>
+            <Button type="button" variant="ghost" className="min-h-12" onClick={onReturn || onClose}>返回日程</Button>
           </div>
         ) : (
           <ul className="space-y-2">
-            {!visibleTasks.length ? <li className="p-3 text-sm text-ink-body">没找到匹配的任务。</li> : null}
+            {!visibleTasks.length ? <li className="flex items-center justify-between gap-2 text-sm text-ink-body">没找到匹配的任务。
+              <Button type="button" variant="ghost" className="min-h-12" onClick={() => setQuery('')}>清空搜索</Button>
+            </li> : null}
             {visibleTasks.map((task) => {
-              const slot = taskSlot(task, selectedPeriod);
+              const choices = schedule.previewChoices?.(task, selectedPeriod);
               const itemKey = `${task.kind || 'task'}:${task.id}`;
               return (
                 <li
                   key={itemKey}
-                  className="flex items-center justify-between gap-3 rounded-xl border border-rule bg-paper p-3"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rule bg-paper p-3"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -105,17 +107,23 @@ export default function ScheduleTaskPicker({ schedule, onClose, onAdded }) {
                       <p className="mt-1 text-xs text-ink-body">等待 {task.blocking_tasks.join('、')}</p>
                     ) : null}
                   </div>
-                  {task.blocking_tasks?.length ? null : <Button
+                  {task.blocking_tasks?.length ? null : choices?.length ? (
+                    <div className="flex flex-col items-end gap-2">
+                      {choices.map((item) => <Button key={+item.start} type="button" size="sm" className="min-h-12 flex-wrap"
+                        disabled={Boolean(addingTaskId)} variant={item === choices[0] ? 'primary' : 'secondary'}
+                        onClick={() => handlePickUnscheduledTask(task, selectedPeriod, item)}>
+                        {item.shortMinutes ? '先做 ' + item.shortMinutes + ' 分钟' : '加入'} · {slotLabel(item)}
+                      </Button>)}
+                    </div>
+                  ) : <Button
                     type="button"
                     size="sm"
                     variant="primary"
-                    disabled={Boolean(addingTaskId) || !slot}
-                    onClick={() => void handlePickUnscheduledTask(task, selectedPeriod, slot?.shortMinutes)}
+                    disabled={Boolean(addingTaskId) || Boolean(choices)}
+                    onClick={() => void handlePickUnscheduledTask(task, selectedPeriod)}
                     className="min-h-12 shrink-0 rounded-lg px-3 text-xs"
                   >
-                    {addingTaskId === itemKey ? '加入中…' : slot?.shortMinutes
-                      ? <span>{toTimeInputValue(slot.start)}<br />先排 {slot.shortMinutes} 分钟</span>
-                      : slot ? `加入 ${toTimeInputValue(slot.start)}` : '空档不足'}
+                    {addingTaskId === itemKey ? '加入中…' : choices ? '空档不足' : '加入日程'}
                   </Button>}
                 </li>
               );

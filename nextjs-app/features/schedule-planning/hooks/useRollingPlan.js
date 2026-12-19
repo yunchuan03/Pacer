@@ -45,8 +45,9 @@ export default function useRollingPlan({ currentDate, busy, loading, events }) {
     getPlanningInputs(today).then((result) => {
       if (disposed) return;
       const data = result?.data;
-      setSnapshot(Array.isArray(data?.tasks) && Array.isArray(data?.daily_preferences) && Array.isArray(data?.events) ? data : null);
-      setError(result?.error || '');
+      const valid = Array.isArray(data?.tasks) && Array.isArray(data?.daily_preferences) && Array.isArray(data?.events);
+      setSnapshot(valid && !result?.error ? data : null);
+      setError(result?.error || (valid ? '' : '暂时无法读取项目进度。'));
       setNow(new Date());
     }).catch(() => {
       if (!disposed) {
@@ -74,7 +75,8 @@ export default function useRollingPlan({ currentDate, busy, loading, events }) {
       !event.work_log?.elapsed_seconds && keys.has(event.source_type + ':' + event.source_id));
     const choices = enabled && !day.rest && index === 0 ? todayChoices(result) : [];
     const compareRoutes = (destination) => enabled && index === 0 ? dayRoutes(snapshot, result, destination) : [];
-    return { ...result, compareRoutes, day, enabled, releasable, choices, firstBlocks, week: result.days.slice(from, from + 7) };
+    return { ...result, compareRoutes, day, enabled, releasable, choices, firstBlocks,
+      inputs: snapshot, week: result.days.slice(from, from + 7) };
   }, [snapshot, now, currentDate, past, dateKey, events, todayTasks, route]);
 
   return { plan, error, refreshing, retry,

@@ -24,16 +24,18 @@ function readEntry(text, date) {
 
 export default function ScheduleQuickAdd({
   currentDate, events, preference, now, onCreate, onDateChange, disabled, onCreated, autoFocus = false,
+  draft, workday,
 }) {
   const input = useRef(null);
   useEffect(() => { if (autoFocus) input.current?.focus(); }, [autoFocus]);
-  const [text, setText] = useState('');
+  const localDraft = useState('');
+  const [text, setText] = draft || localDraft;
   const [manualStart, setManualStart] = useState(null);
   const [duration, setDuration] = useState(null);
   const [saving, setSaving] = useState(false);
   const entry = readEntry(text, currentDate);
   const minutes = duration ?? entry.minutes ?? 30;
-  const options = { date: currentDate, events, preference, minutes, now };
+  const options = { date: currentDate, events, preference, minutes, now, workday };
   const automatic = manualStart === null && !entry.start;
   const start = automatic ? findOpenSlot(options)?.start
     : manualStart === null ? entry.start : buildDateWithTime(currentDate, manualStart);

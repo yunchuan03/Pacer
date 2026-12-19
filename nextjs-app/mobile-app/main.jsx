@@ -67,7 +67,7 @@ function Workspace({ startupMessage }) {
       />
     );
   } else if (pathname === '/m/inspirations') {
-    page = <InspirationInbox onOrganizeInbox={organizeInbox} />;
+    page = <InspirationInbox onOrganizeInbox={organizeInbox} modelSettings={<DeviceModelSettings />} />;
   } else if (!isAssistant) {
     page = <MobileTodayView />;
   }

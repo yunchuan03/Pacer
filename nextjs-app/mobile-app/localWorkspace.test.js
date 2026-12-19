@@ -220,6 +220,26 @@ it('keeps a booked mobile task on its planned day and targets the selected event
   expect((await api(`/projects/${project.id}`)).data.progress).toBe(100);
 });
 
+it('deduplicates notes and rejects a stale or occupied move offline', async () => {
+  const workspace = emptyWorkspace();
+  const api = createDeviceRequest(async (operation) => operation(workspace));
+  const note = { title: '交样稿', source_type: 'custom', start_time: '2027-05-05T15:00:00', end_time: '2027-05-05T15:30:00' };
+  const create = (headers) => api('/schedules/events', { method: 'POST', headers, body: JSON.stringify(note) });
+  const key = { 'Idempotency-Key': 'inspiration:42' };
+  const { data } = await create(key);
+  expect((await create(key)).data.id).toEqual(data.id);
+  expect(workspace.events).toHaveLength(1);
+  const move = (from, to, start_time, end_time) => api('/schedules/events/' + data.id, {
+    method: 'PUT', body: JSON.stringify({ expected_start_time: from, expected_end_time: to, start_time, end_time }),
+  });
+  const later = '2027-05-05T16:00:00';
+  expect((await move(note.start_time, note.end_time, note.end_time, later)).error).toBeNull();
+  expect((await move(note.start_time, note.end_time, note.end_time, later)).error).toMatch(/变化/);
+  await create();
+  expect((await move(note.end_time, later, note.start_time, note.end_time)).error).toMatch(/占用/);
+  expect((await create(key)).data.start_time).toEqual(note.end_time);
+});
+
 it('keeps archived work, explicitly revises remaining work, and completes a proposal offline', async () => {
   vi.useFakeTimers({ toFake: ['Date'] });
   try {
@@ -252,6 +272,12 @@ it('keeps archived work, explicitly revises remaining work, and completes a prop
     const until = day + 'T11:30:00';
     await submit('/schedules/progress', { ...suggestion, action: 'defer', defer_until: until });
     expect((await inspect()).data.tasks[0]).toMatchObject({ defer_until: until, remaining_minutes: 40 });
+    const undo = { ...suggestion, action: 'undo_defer', expected_defer_until: until };
+    expect((await api('/schedules/progress', { method: 'POST', body: JSON.stringify({ ...undo, end_time: until }) })).error).toMatch(/占用/);
+    await submit('/schedules/progress', undo);
+    expect((await inspect()).data.tasks[0].defer_until).toBeFalsy();
+    expect((await api('/schedules/progress', { method: 'POST', body: JSON.stringify(undo) })).error).toMatch(/变化/);
+    await submit('/schedules/progress', { ...suggestion, action: 'defer', defer_until: until });
     expect(workspace.events).toHaveLength(2);
     const result = await submit('/schedules/progress', {
       ...source, action: 'complete', start_time: until, end_time: day + 'T12:10:00',

@@ -32,6 +32,25 @@ def _create_in_memory_session_factory():
     return TestingSessionLocal
 
 
+def test_planning_can_preview_a_habit_without_creating_an_event(monkeypatch):
+    session_factory = _create_in_memory_session_factory()
+
+    def override_get_db():
+        with session_factory() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    client = TestClient(app)
+    habit = client.post("/habits/", json={
+        "user_id": 1, "name": "晨读", "repeat_days": ["Mon"],
+        "start_time": "08:00:00", "end_time": "08:20:00",
+    })
+    assert habit.is_success, habit.text
+    plan = client.get("/schedules/planning", params={"from_date": date.today().isoformat()}).json()
+    assert plan["habits"][0]["name"] == "晨读"
+    assert plan["events"] == []
+
+
 def test_rolling_plan_uses_real_work_and_one_off_capacity(monkeypatch):
     session_factory = _create_in_memory_session_factory()
 
@@ -280,6 +299,13 @@ def test_explicit_remaining_and_deferral_survive_reload_then_complete_suggestion
     snapshot = client.get('/schedules/planning', params={'from_date': day.isoformat()}).json()
     assert snapshot['tasks'][0]['remaining_minutes'] == 35
     assert snapshot['tasks'][0]['defer_until'] == until
+    undo = {**suggestion, 'action': 'undo_defer', 'expected_defer_until': until}
+    assert client.post('/schedules/progress', json={**undo, 'expected_defer_until': suggestion['end_time']}).status_code == 409
+    assert client.post('/schedules/progress', json={**undo, 'end_time': until}).status_code == 409
+    restored = client.post('/schedules/progress', json=undo)
+    assert restored.status_code == 200 and restored.json()['defer_until'] is None
+    assert client.post('/schedules/progress', json=undo).status_code == 409
+    assert client.post('/schedules/progress', json={**suggestion, 'action': 'defer', 'defer_until': until}).status_code == 200
     assert client.post('/schedules/progress', json={**suggestion, 'action': 'complete'}).status_code == 409
     complete = {**source, 'action': 'complete', 'start_time': until, 'end_time': f'{day}T12:05:00'}
     result = client.post('/schedules/progress', json=complete)
@@ -290,6 +316,35 @@ def test_explicit_remaining_and_deferral_survive_reload_then_complete_suggestion
     assert client.get(meeting_endpoint).json() == original_meeting
     assert client.get(f"/tasks/{task['id']}").json()['status'] == 'completed'
     assert client.get(f"/schedules/events/{first['id']}").json()['work_log'] == record
+
+
+def test_inspiration_and_guarded_reschedule_use_the_live_calendar(monkeypatch):
+    sessions = _create_in_memory_session_factory()
+
+    def override_get_db():
+        with sessions() as db:
+            yield db
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, override_get_db)
+    client = TestClient(app)
+    start = '2027-05-05T15:00:00'
+    end = '2027-05-05T15:30:00'
+    note = {'user_id': 1, 'title': '交样稿', 'start_time': start, 'end_time': end}
+    url = '/schedules/events'
+    headers = {'Idempotency-Key': 'inspiration:42'}
+    created = client.post(url, json=note, headers=headers).json()
+    assert client.post(url, json=note, headers=headers).json()['id'] == created['id']
+    endpoint = f"{url}/{created['id']}"
+    move = {'expected_start_time': start, 'expected_end_time': end,
+            'start_time': end, 'end_time': '2027-05-05T16:00:00'}
+    assert client.put(endpoint, json=move).status_code == 200
+    assert client.put(endpoint, json=move).status_code == 400
+    undo = {'expected_start_time': end, 'expected_end_time': move['end_time'],
+            'start_time': start, 'end_time': end}
+    assert client.post(url, json={**note, 'title': '面试'}).status_code == 200
+    assert client.put(endpoint, json=undo).status_code == 400
+    assert client.get(endpoint).json()['start_time'] == end
+    assert client.post(url, json=note, headers=headers).json()['start_time'] == end
 
 
 def test_two_devices_resume_and_submit_the_same_project_once(monkeypatch):

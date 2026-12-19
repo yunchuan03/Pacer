@@ -1,6 +1,6 @@
 {
-  "latest_version": "1.3.0",
-  "latest_version_code": 8,
-  "download_url": "https://github.com/yunchuan03/Pacer/releases/download/v1.3.0/pacer-android-1.3.0.apk",
-  "release_notes": "在「规划」比较今日路线，预览阶段成果、预计完成时间和对其他项目的影响。点「按这条走」进入专注模式，完成、推迟或修改剩余时间后自动重排。移除计时打卡，保留历史工时。使用自建同步服务时，请同步升级服务端以支持新的进度字段。"
+  "latest_version": "1.4.0",
+  "latest_version_code": 9,
+  "download_url": "https://github.com/yunchuan03/Pacer/releases/download/v1.4.0/pacer-android-1.4.0.apk",
+  "release_notes": "打开日程就能看到下一步建议，从项目直接预览今日路线。今天时间不够，可先做一段或选下次完整空档。推迟前看到具体时间，之后可以撤销。手机立项后能直接写第一步，速记可识别时间并确认加入日程，模型配置失败后保留原文。"
 }

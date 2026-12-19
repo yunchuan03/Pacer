@@ -200,7 +200,7 @@ const TaskItem = ({
   );
 };
 
-const TaskLibrary = () => {
+const TaskLibrary = ({ onReturn }) => {
   const { tasks, loading, error, refetch, removeTaskById } = useUnscheduledTasks();
   const [expandedTaskIds, setExpandedTaskIds] = useState({});
   const [decomposingTaskIds, setDecomposingTaskIds] = useState({});
@@ -304,20 +304,22 @@ const TaskLibrary = () => {
       return <LoadingSpinner size="sm" label="加载任务中..." className="py-8" />;
     }
     if (error) {
-      return <InlineNotice tone="error">加载任务失败。</InlineNotice>;
+      return <InlineNotice tone="error" action={<Button type="button" variant="ghost" className="min-h-11" onClick={refetch}>重试</Button>}>
+        加载任务失败。
+      </InlineNotice>;
     }
     if (normalizedTasks.length === 0) {
       return (
         <div className="space-y-1.5 py-6 text-center">
-          <p className="text-sm text-ink-muted">没有未安排的任务。</p>
-          <p className="text-xs leading-5 text-ink-muted">
-            仅「进行中」项目的未完成且未排程任务会显示在这里，可在工作台或项目详情中启动项目或展开下一阶段。
-          </p>
+          <p className="text-sm text-ink-body">进行中的项目没有待排任务。</p>
+          {onReturn ? <Button type="button" variant="ghost" className="min-h-11" onClick={onReturn}>返回日程</Button> : null}
         </div>
       );
     }
 
-    if (!visibleTasks.length) return <p className="py-4 text-sm text-ink-body">没找到匹配的任务。</p>;
+    if (!visibleTasks.length) return <div className="flex items-center justify-between gap-2 text-sm text-ink-body">
+      没找到匹配的任务。<Button type="button" variant="ghost" className="min-h-11" onClick={() => setQuery('')}>清空搜索</Button>
+    </div>;
     return (
       <ol className="list-none p-0">
         {visibleTasks.map((task) => (

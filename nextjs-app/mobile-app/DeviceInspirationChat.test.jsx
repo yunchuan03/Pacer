@@ -57,6 +57,22 @@ it('clears only device history after confirmation and starts a new conversation 
   expect(button('清空聊天记录')).toBeEnabled();
 });
 
+it('returns to the same device draft and only sends again when the user retries', async () => {
+  runInspirationAssistant.mockRejectedValueOnce(new Error('模型服务返回 HTTP 401')).mockResolvedValueOnce('整理好了');
+  render(<DeviceInspirationChat active />);
+  const draft = await screen.findByLabelText('发给灵感助手');
+  fireEvent.change(draft, { target: { value: '保留原文' } });
+  fireEvent.click(button('发送'));
+  fireEvent.click(await screen.findByRole('button', { name: '去配置' }));
+  expect(await screen.findByLabelText('模型 ID')).toBeVisible();
+  fireEvent.click(button('返回原处'));
+  expect(draft).toHaveValue('保留原文');
+  expect(runInspirationAssistant).toHaveBeenCalledTimes(1);
+  fireEvent.click(button('重试'));
+  expect(await screen.findByText('整理好了')).toBeVisible();
+  expect(runInspirationAssistant).toHaveBeenCalledTimes(2);
+});
+
 it('allows clearing without a configured model and reports storage failures without hiding history', async () => {
   DeviceModel.read.mockResolvedValue({ hasKey: false });
   render(<DeviceInspirationChat active />);
