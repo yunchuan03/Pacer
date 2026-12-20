@@ -2,17 +2,20 @@ import { format, isSameDay, startOfDay } from 'date-fns';
 import { getPlanningInputs } from '@/services/scheduleApi';
 import { buildRollingPlan } from './rollingPlan';
 import { findOpenSlot, taskMinutes } from './scheduleSlots';
+import { readDayChange } from './planningPreference';
 import { finishTime } from './taskForecast';
 
 export const slotLabel = (slot, now = new Date()) =>
   finishTime(slot.start, now) + '–' + format(slot.end, 'HH:mm');
 
 export async function readCalendar(now = new Date()) {
-  const { data, error } = await getPlanningInputs(format(now, 'yyyy-MM-dd'));
+  const day = format(now, 'yyyy-MM-dd');
+  const { data, error } = await getPlanningInputs(day);
   if (error || !Array.isArray(data?.daily_preferences) || !Array.isArray(data?.events) || !Array.isArray(data?.tasks)) {
     throw new Error(error || '暂时读不到可用时间，请重试。');
   }
-  return data;
+  const change = data.auto_schedule_enabled !== false && readDayChange(day, now).value;
+  return change ? { ...data, todayChange: change } : data;
 }
 
 // Reuse the rolling calendar's real capacity, habits, breaks and per-date overrides.

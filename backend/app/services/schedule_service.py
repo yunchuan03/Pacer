@@ -155,12 +155,14 @@ class ScheduleService:
         for task in tasks:
             project = task.project
             phase = phases.get((project.id, task.phase_id))
+            launch_link = TaskLaunchLink.model_validate(task.launch_link) if task.launch_link else None
             kind = SourceType.SUBTASK if task.subtasks else SourceType.TASK
             for source in task.subtasks or [task]:
                 if source.status == TaskStatus.COMPLETED:
                     continue
                 items.append({
                     "id": source.id, "kind": kind, "title": source.title,
+                    "launch_link": launch_link,
                     "description": source.description, "estimated_hours": source.estimated_hours,
                     "remaining_minutes": source.remaining_minutes, "defer_until": source.defer_until,
                     "project_id": project.id, "project_name": project.name,
@@ -182,6 +184,7 @@ class ScheduleService:
             "events": [{
                 "id": event.id, "source_type": event.source_type, "source_id": event.source_id,
                 "start_time": event.start_time, "end_time": event.end_time, "status": event.status,
+                "is_flexible": event.is_flexible,
                 "work_log": event.work_log, "started": bool(event.actual_start_time),
             } for event in events if event.status != EventStatus.CANCELED],
             "habits": [{

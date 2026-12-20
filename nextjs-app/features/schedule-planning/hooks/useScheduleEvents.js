@@ -11,6 +11,9 @@ import useForegroundSync from '@/hooks/useForegroundSync';
 import { getCurrentUserId } from '@/services/userSession';
 import { fixPlannedBlocks, saveDayBudget, updateTaskProgress } from '@/services/scheduleApi';
 import useRollingPlan from './useRollingPlan';
+import { recordAgentFeedback } from '../utils/agentMemory';
+import { advanceProposal } from '../utils/nextStep';
+import { buildRollingPlan } from '../utils/rollingPlan';
 import useSlotPicker from './useSlotPicker';
 import { choosePlacement, placementOptions, readCalendar, sameSlot, slotLabel, deferProposal } from '../utils/placementOptions';
 import { getCachedView, invalidateCachedView, setCachedView } from '@/utils/viewCache';
@@ -115,7 +118,7 @@ export default function useScheduleEvents() {
   const { choose: chooseSlot, dialog: slotDialog } = useSlotPicker();
   const [generating, setGenerating] = useState(false);
   const [placementNotice, setPlacementNotice] = useState('');
-  const [deferred, setDeferred] = useState(null);
+  const [lastMove, setLastMove] = useState(null);
   const writing = useRef(false);
   const queuedTask = useRef(null);
   const [error, setError] = useState('');
@@ -528,6 +531,7 @@ export default function useScheduleEvents() {
       }
       if (selectedDay.current === dateKey) {
         setPreference(result.data);
+        if (planning.plan?.change) planning.resetChange();
         setSchedulingSummary(null);
         setPlacementNotice(budget ? '仅调整了这一天的工作量，已固定的安排保留。' : '已恢复每周设置。');
       }
@@ -552,6 +556,7 @@ export default function useScheduleEvents() {
         schedule_date: dateKey,
         not_before: formatScheduleTime(new Date()),
         include_habits: !block,
+        ...(plan.inputs.todayChange ? { today_change: plan.inputs.todayChange } : {}),
         ...(plan.route ? { today_route: plan.route } : {}),
         ...(plan.todayTasks ? { today_tasks: plan.todayTasks } : {}),
         blocks: blocks.map(({ task, start, end }) => ({
@@ -629,7 +634,7 @@ export default function useScheduleEvents() {
     }
   };
 
-  const moveLater = async (event, block, undo = null, preview = null) => {
+  const moveWork = async ({ event, block, undo, preview, advance = false }) => {
     if (writing.current || busy || loading) return false;
     writing.current = true;
     setPlacing(true);
@@ -645,6 +650,14 @@ export default function useScheduleEvents() {
           || +new Date(current.start_time) !== +expected.start || +new Date(current.end_time) !== +expected.end) {
           throw new Error('这条日程已变化，请刷新后重试。');
         }
+        if (advance && !undo) {
+          const day = buildRollingPlan({ ...input, tasks: [] }).days[0];
+          const proposal = advanceProposal(input, day, current);
+          if (day.key !== dateKey || !proposal || current.source_type !== event.source_type || current.source_id !== event.source_id) {
+            throw new Error('这项任务或今天的空档已变化，保留原安排。');
+          }
+          return proposal.slot;
+        }
       }
       if (block && !undo) {
         const current = input.tasks.find((item) => item.id === block.task.id && item.kind === block.task.kind);
@@ -652,9 +665,9 @@ export default function useScheduleEvents() {
           throw new Error('任务安排已变化，请刷新后重试。');
         }
       }
-      if (!undo) return deferProposal(input, planning.plan, event, block);
+      if (!undo) return deferProposal({ ...input, todayChange: planning.plan?.change }, planning.plan, event, block);
       if (findConflict(input.events, original.start, original.end, event?.id)) {
-        throw new Error('原时间已被占用，已保留推迟后的安排。');
+        throw new Error('原时间已被占用，已保留当前安排。');
       }
       return original;
     };
@@ -662,9 +675,10 @@ export default function useScheduleEvents() {
       const slot = await read();
       if (selectedDay.current !== dateKey) return false;
       if (!slot) throw new Error('近期没有合适的后续空档，原安排已保留。');
-      if (!undo && (!sameSlot(preview, slot) || !isSameDay(slot.start, currentDate))) {
+      if (!undo && (advance || !sameSlot(preview, slot) || !isSameDay(slot.start, currentDate))) {
         const ok = await confirmWithDialog({ title: '确认改期', description: '将「' + (block?.task.title ?? event.title)
-          + '」移至' + slotLabel(slot) + '？', confirmLabel: '确认改期', tone: 'default' });
+          + '」' + (advance ? '从' + slotLabel(original) + ' 提前至' : '移至') + slotLabel(slot) + '？',
+          confirmLabel: '确认改期', tone: 'default' });
         if (!ok || selectedDay.current !== dateKey) return false;
         if (!sameSlot(slot, await read())) throw new Error('空档已变化，请重新选择。');
       }
@@ -690,7 +704,8 @@ export default function useScheduleEvents() {
       window.dispatchEvent(new Event(TASK_LIBRARY_REFRESH_EVENT));
       if (selectedDay.current !== dateKey) return true;
       const message = '「' + (block?.task.title ?? event.title) + '」' + (undo ? '已恢复到' : '已移至') + slotLabel(slot);
-      setDeferred(undo ? null : { event, block, original, slot, message });
+      setLastMove(undo ? null : { event, block, original, slot, message, advance });
+      if (!undo && !advance) recordAgentFeedback('defer');
       setPlacementNotice(message);
       await refreshSchedule(currentDate, false, { preserveEvents: true });
       return true;
@@ -712,7 +727,7 @@ export default function useScheduleEvents() {
       return persistEventUpdate(event, { status: 'pending' }, { refreshTaskLibrary: Boolean(linked) });
     }
     const start = block?.start ?? +new Date(event.start_time);
-    if (action === 'defer') return moveLater(event, block, null, deferSlot);
+    if (action === 'defer') return moveWork({ event, block, preview: deferSlot });
     if (!linked) return persistEventUpdate(event, { status: 'completed' });
     const key = block?.key ?? event.id;
     writing.current = true;
@@ -737,6 +752,7 @@ export default function useScheduleEvents() {
       }
       if (action === 'remaining') setPlacementNotice(planning.plan?.enabled
         ? `已按剩余 ${minutes} 分钟重新安排。` : `已保存剩余 ${minutes} 分钟。`);
+      if (block) planning.finishOne(block.key);
       await refreshSchedule(currentDate, false, { preserveEvents: true });
       return true;
     } catch (problem) {
@@ -936,8 +952,9 @@ export default function useScheduleEvents() {
     generating,
     preference,
     placementNotice,
-    undoDefer: deferred && deferred.message === placementNotice
-      ? () => moveLater(deferred.event, deferred.block, deferred) : null,
+    advanceEvent: (event, title, preview) => moveWork({ event: { ...event, title }, preview, advance: true }),
+    undoMove: lastMove && lastMove.message === placementNotice
+      ? { label: lastMove.advance ? '撤销提前' : '撤销推迟', run: () => moveWork({ ...lastMove, undo: lastMove }) } : null,
     dismissPlacementNotice: () => setPlacementNotice(''),
     phaseCompletedNotice,
     dismissPhaseCompletedNotice: () => setPhaseCompletedNotice(null),

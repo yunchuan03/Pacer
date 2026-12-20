@@ -110,6 +110,165 @@ describe('ScheduleForm', () => {
       });
     }
 
+    const changeToday = async () => {
+      const button = await screen.findByRole('button', { name: '计划有变' });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+    };
+
+    it('pauses flexible work, reopens from the current time and undoes a stop without writes', async () => {
+      mockWorkspace();
+      const first = renderScheduleForm(true);
+      await changeToday();
+      fireEvent.click(screen.getByRole('button', { name: '先停一下，回来再排' }));
+      expect(screen.queryByText(task.title)).not.toBeInTheDocument();
+      first.unmount();
+      vi.setSystemTime(new Date('2026-05-01T10:32:00'));
+      renderScheduleForm(true);
+      fireEvent.click(await screen.findByRole('button', { name: '从现在继续' }));
+      expect(await screen.findByText('10:35–11:05')).toBeInTheDocument();
+      await changeToday();
+      fireEvent.click(screen.getByRole('button', { name: '今天就到这儿' }));
+      expect(screen.queryByText(task.title)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '撤销收工' }));
+      expect(screen.getByRole('heading', { name: task.title })).toBeInTheDocument();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('keeps appointments visible and avoids adding a second task after a voluntary rest-day step', async () => {
+      const appointment = { id: 23, status: 'pending', title: '接人', source_type: 'custom',
+        start_time: '2026-05-01T11:00:00', end_time: '2026-05-01T11:30:00' };
+      mockWorkspace({ events: [appointment], daily_preferences: [rest], tasks: [task, { ...task, title: '第二件', id: 74 }] });
+      const first = renderScheduleForm(true);
+      await changeToday();
+      fireEvent.click(screen.getByRole('button', { name: '有空，想做一件事' }));
+      expect(screen.getByRole('heading', { name: task.title })).toBeVisible();
+      expect(screen.queryByText('接人')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '全天' }));
+      expect(screen.getByText('接人')).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '现在' }));
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(screen.getByRole('button', { name: '完成' }));
+      await waitFor(() => expect(screen.getByRole('heading', { name: '接人' })).toBeVisible());
+      first.unmount();
+      renderScheduleForm(true);
+      await screen.findByText('今天只做这一件');
+      expect(screen.queryByText('第二件')).not.toBeInTheDocument();
+      expect(writes().map(([path]) => path)).toEqual(['/schedules/progress']);
+    });
+
+    it('uses a one-off window around a live appointment without replacing the saved route', async () => {
+      const route = { kind: 'goal', ids: [4] };
+      saveDayChoice('2026-05-01', { route });
+      mockWorkspace({ tasks: [{ ...task, estimated_hours: 1 }], events: [{
+        id: 82, title: '电话', status: 'pending', source_type: 'custom',
+        start_time: '2026-05-01T14:30:00', end_time: '2026-05-01T15:00:00',
+      }] });
+      renderScheduleForm(true);
+      await changeToday();
+      fireEvent.click(screen.getByRole('button', { name: '我知道什么时候有空' }));
+      fireEvent.change(screen.getByLabelText('有空开始时间'), { target: { value: '14:00' } });
+      fireEvent.change(screen.getByLabelText('有空结束时间'), { target: { value: '15:00' } });
+      fireEvent.click(screen.getByRole('button', { name: '只排这段时间' }));
+      expect(screen.getByText('14:00–14:30')).toBeVisible();
+      expect(screen.getByRole('button', { name: '整项完成' })).toBeVisible();
+      expect(readDayChoice('2026-05-01')).toEqual({ route });
+      fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+      expect(screen.getByText('09:00–10:00')).toBeVisible();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('keeps a voluntary step stable and lets me confirm it after the gap without assuming completion', async () => {
+      mockWorkspace({ daily_preferences: [rest] });
+      const first = renderScheduleForm(true);
+      await changeToday();
+      fireEvent.click(screen.getByRole('button', { name: '有空，想做一件事' }));
+      expect(screen.getByText('09:00–09:30')).toBeVisible();
+      vi.setSystemTime(new Date('2026-05-01T09:25:00'));
+      fireEvent(document, new Event('visibilitychange'));
+      expect(screen.getByText('09:00–09:30')).toBeVisible();
+      first.unmount();
+      vi.setSystemTime(new Date('2026-05-01T10:00:00'));
+      renderScheduleForm(true);
+      const confirm = await screen.findByRole('button', { name: '已经完成' });
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(confirm);
+      await screen.findByText('这次就到这里');
+      expect(writes()).toHaveLength(1);
+      expect(JSON.parse(writes()[0][1].body)).toMatchObject({ action: 'complete', source_id: 72,
+        start_time: '2026-05-01T09:00:00', end_time: '2026-05-01T09:30:00' });
+    });
+
+    function modelRoutes(steps) {
+      const local = apiRequest.getMockImplementation();
+      apiRequest.mockImplementation(async (url, options) => {
+        if (url !== '/ai-assist/schedule-agent') return local(url, options);
+        const state = JSON.parse(JSON.parse(options.body).state);
+        if (!state.observations.length) return { data: { action: 'simulate', routes: [{ steps }] } };
+        return { data: { action: 'choose', option: 1, reason: '先校对论文，给下午留空' } };
+      });
+    }
+    function enableAgent() {
+      fireEvent.click(screen.getByText('AI 日程助理'));
+      fireEvent.click(screen.getByRole('checkbox', { name: '在本机启用 AI 日程助理' }));
+    }
+    it('uses plain language locally, preserves a draft on error and applies a simulated agent plan after opt-in', async () => {
+      const second = { ...task, id: 74, project_id: 5, title: '检查论据', project_name: '论文' };
+      mockWorkspace({ tasks: [task, second] });
+      modelRoutes([{ key: 'subtask:74', minutes: 30 }]);
+      renderScheduleForm();
+      await changeToday();
+      const sentence = screen.getByRole('textbox', { name: '说说今天的变化' });
+      fireEvent.change(sentence, { target: { value: '明天有点累' } });
+      fireEvent.click(screen.getByRole('button', { name: '调整' }));
+      expect(screen.getByRole('alert')).toHaveTextContent('没听懂');
+      expect(sentence).toHaveValue('明天有点累');
+      fireEvent.change(sentence, { target: { value: '我现在只有半小时' } });
+      fireEvent.click(screen.getByRole('button', { name: '调整' }));
+      expect(screen.getByText('今天只排 09:00–09:30')).toBeVisible();
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+      await changeToday();
+      enableAgent();
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(screen.getByRole('button', { name: '帮我排' }));
+      await screen.findByText('AI · 先校对论文，给下午留空');
+      expect(screen.getByRole('heading', { name: '检查论据' })).toBeVisible();
+      expect(writes().map(([path]) => path)).toEqual(['/ai-assist/schedule-agent', '/ai-assist/schedule-agent']);
+      fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+      expect(screen.getByRole('heading', { name: task.title })).toBeVisible();
+    });
+
+    it('retains the original route and the typed preference if the AI would cause a missed deadline', async () => {
+      mockWorkspace({ tasks: [{ ...task, end_date: '2026-05-01' },
+        { ...task, id: 81, title: '查看格式', project_id: 7, project_name: '论文' }],
+        daily_preferences: [{ day_of_week: 5, is_workday: true, max_daily_hours: 0.5 }] });
+      modelRoutes([{ key: 'subtask:81', minutes: 30 }]);
+      renderScheduleForm();
+      await changeToday();
+      const field = screen.getByRole('textbox', { name: '说说今天的变化' });
+      fireEvent.change(field, { target: { value: '按难度选' } });
+      enableAgent();
+      fireEvent.click(screen.getByRole('button', { name: '帮我排' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent('已保留原安排');
+      expect(field).toHaveValue('按难度选');
+      fireEvent.click(screen.getByRole('button', { name: '关闭调整' }));
+      expect(screen.getByRole('heading', { name: task.title })).toBeVisible();
+      expect(writes().map(([url]) => url)).toEqual(['/ai-assist/schedule-agent', '/ai-assist/schedule-agent']);
+    });
+
+    it('asks which goal to protect only when one can meet its deadline at the expense of the other', async () => {
+      const due = { ...task, end_date: '2026-05-01' };
+      mockWorkspace({ tasks: [due, { ...due, id: 74, project_id: 5, title: '检查论据', project_name: '论文' }],
+        daily_preferences: [{ day_of_week: 5, is_workday: true, max_daily_hours: 0.5 }] });
+      renderScheduleForm();
+      const pick = await screen.findByRole('button', { name: /先保「论文」/ });
+      expect(pick).toHaveTextContent('「春季画册」截止前还差 30 分钟');
+      fireEvent.click(pick);
+      expect(screen.getByRole('heading', { name: '检查论据' })).toBeVisible();
+      expect(writes()).toHaveLength(0);
+    });
+
     it('previews the requested project without replacing the route until accepted', async () => {
       currentMockSearchParams.set('project', '5');
       const old = { kind: 'goal', ids: [4] };
@@ -217,26 +376,83 @@ describe('ScheduleForm', () => {
       expect(writes()).toHaveLength(0);
     });
 
-    it('previews the next workday across all views and can place just 15 minutes on a regular day off', async () => {
+    it('shows an optional step only in Now and keeps the timeline empty until accepted', async () => {
       mockWorkspace({ daily_preferences: [rest] });
       renderScheduleForm(true);
-      await screen.findByText('今天休息 · 明天 09:00–09:30');
-      for (const view of ['全天', '规划', '专注']) {
-        fireEvent.click(screen.getByRole('button', { name: view }));
-        expect(screen.getByRole('heading', { name: task.title })).toBeInTheDocument();
-        expect(screen.queryByText('从任务库添加')).not.toBeInTheDocument();
-        if (view === '规划') {
-          fireEvent.click(screen.getByRole('button', { name: '手动安排' }));
-          expect(screen.getByRole('button', { name: '生成日程' })).toBeEnabled();
-        }
-      }
+      await screen.findByRole('button', { name: '现在就做' });
+      expect(screen.getByRole('heading', { name: task.title })).toBeVisible();
+      expect(screen.queryByText(/明天/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '全天' }));
+      expect(screen.getByText('今天还没有安排')).toBeVisible();
+      expect(screen.queryByText(task.title)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '规划' }));
+      expect(screen.queryByRole('heading', { name: task.title })).not.toBeInTheDocument();
+      expect(screen.queryByText('现在就做')).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: '手动安排' }));
+      expect(screen.getByRole('button', { name: '生成日程' })).toBeEnabled();
+      fireEvent.click(screen.getByRole('button', { name: '现在' }));
+      fireEvent.click(screen.getByRole('button', { name: '现在就做' }));
+      expect(screen.getByRole('button', { name: '完成' })).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '全天' }));
+      expect(screen.getByRole('button', { name: '查看「确认封面」' })).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '撤销' }));
+      expect(screen.getByText('今天还没有安排')).toBeVisible();
       expect(writes()).toHaveLength(0);
-      fireEvent.click(screen.getByRole('button', { name: '今天 09:00 先做 15 分钟' }));
+    });
+
+    it('offers available work after hours even if the earliest future appointment is already booked', async () => {
+      vi.setSystemTime(new Date('2026-05-01T20:07:00'));
+      const fixed = { id: 11, source_type: 'subtask', source_id: 75, title: '明天签收', status: 'pending',
+        start_time: '2026-05-02T08:00:00', end_time: '2026-05-02T08:30:00' };
+      mockWorkspace({ tasks: [{ ...task, id: 75, title: fixed.title },
+        { ...task, launch_link: { url: 'https://example.com/cover' } }], events: [fixed] });
+      renderScheduleForm();
+      fireEvent.click(await screen.findByRole('button', { name: '现在就做' }));
+      expect(screen.getByText('20:07–20:37')).toBeVisible();
+      expect(screen.getByRole('link', { name: '打开链接' })).toHaveAttribute('href', 'https://example.com/cover');
+      expect(screen.getByRole('heading', { name: task.title })).toBeVisible();
+      expect(screen.queryByText(fixed.title)).not.toBeInTheDocument();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('offers a gap after a recurring habit and never labels it as available now', async () => {
+      mockWorkspace({ daily_preferences: [rest], habits: [{ id: 4, repeat_days: ['Fri'], start_time: '09:00', end_time: '09:45' }] });
+      renderScheduleForm();
+      const later = await screen.findByRole('button', { name: '只安排这一件' });
+      expect(screen.queryByText('现在就做')).not.toBeInTheDocument();
+      expect(screen.getByText(/今天 09:45–10:15/)).toBeVisible();
+      fireEvent.click(later);
+      expect(screen.getByText('09:45–10:15')).toBeVisible();
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('can use the time before a later appointment even after finishing another task', async () => {
+      vi.setSystemTime(new Date('2026-05-01T19:00:00'));
+      mockWorkspace({ events: [
+        { id: 52, title: '刚写完', source_type: 'task', source_id: 50, status: 'completed',
+          start_time: '2026-05-01T18:00:00', end_time: '2026-05-01T19:00:00' },
+        { id: 54, title: '接人', source_type: 'custom', status: 'pending',
+          start_time: '2026-05-01T19:20:00', end_time: '2026-05-01T20:00:00' },
+      ] });
+      renderScheduleForm(true);
+      fireEvent.click(await screen.findByRole('button', { name: '现在就做' }));
+      expect(screen.getByText('19:00–19:15')).toBeVisible();
+      expect(screen.getByRole('button', { name: '整项完成' })).toBeEnabled();
+      fireEvent.click(screen.getByRole('button', { name: '全天' }));
+      expect(screen.getAllByRole('listitem').map((item) => item.querySelector('button').getAttribute('aria-label')))
+        .toEqual(['查看「刚写完」', '查看「确认封面」', '查看「接人」']);
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('offers an explicit after-hours placement when automatic scheduling is off', async () => {
+      vi.setSystemTime(new Date('2026-05-01T20:00:00'));
+      mockWorkspace({ auto_schedule_enabled: false });
+      renderScheduleForm();
+      const place = await screen.findByRole('button', { name: '安排在 20:00–20:30' });
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(place);
       await screen.findByRole('button', { name: '完成' });
-      expect(writes()).toHaveLength(1);
-      expect(JSON.parse(writes()[0][1].body)).toMatchObject({
-        source_type: 'subtask', source_id: 72, start_time: '2026-05-01T09:00:00', end_time: '2026-05-01T09:15:00',
-      });
+      expect(writes().map(([path]) => path)).toEqual(['/schedules/events']);
     });
 
     it('shows the next actual fixed segment and navigates to the date without booking it again', async () => {
@@ -244,9 +460,48 @@ describe('ScheduleForm', () => {
         source_id: task.id, status: 'pending', start_time: '2026-05-04T14:00:00', end_time: '2026-05-04T14:30:00' }] });
       renderScheduleForm();
       await screen.findByText('今天休息 · 5月4日 14:00–14:30');
-      expect(screen.queryByText(/先做 15/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /现在就做|只安排这一件/ })).not.toBeInTheDocument();
       fireEvent.click(screen.getByRole('button', { name: '查看那天的安排' }));
       await screen.findByRole('button', { name: '查看「确认封面」' });
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('can bring a movable booking forward after confirmation and undo it without creating a copy', async () => {
+      vi.setSystemTime(new Date('2026-05-01T20:00:00'));
+      const event = { id: 55, title: task.title, source_type: task.kind, source_id: task.id, status: 'pending', is_flexible: true,
+        start_time: '2026-05-02T09:00:00', end_time: '2026-05-02T09:45:00' };
+      mockWorkspace({ events: [event] });
+      renderScheduleForm(true);
+      const move = await screen.findByRole('button', { name: '提前到今天 20:00–20:45' });
+      fireEvent.click(move);
+      const dialog = await screen.findByRole('dialog');
+      expect(dialog).toHaveTextContent('明天 09:00–09:45');
+      expect(writes()).toHaveLength(0);
+      fireEvent.click(within(dialog).getByRole('button', { name: '确认改期' }));
+      const undo = await screen.findByRole('button', { name: '撤销提前' });
+      expect(event.start_time).toBe('2026-05-01T20:00:00');
+      expect(event.end_time).toBe('2026-05-01T20:45:00');
+      await waitFor(() => expect(undo).toBeEnabled());
+      fireEvent.click(undo);
+      await waitFor(() => expect(event.start_time).toBe('2026-05-02T09:00:00'));
+      expect(event.end_time).toBe('2026-05-02T09:45:00');
+      expect(writes().map(([path]) => path)).toEqual(['/schedules/events/55', '/schedules/events/55']);
+      expect(JSON.parse(writes()[0][1].body).expected_start_time).toBe('2026-05-02T09:00:00');
+    });
+
+    it.each(['fixed', 'occupied'])('abandons an advance when availability changes during confirmation (%s)', async (reason) => {
+      const event = { id: 55, source_type: task.kind, source_id: task.id, status: 'pending', is_flexible: true,
+        start_time: '2026-05-02T09:00:00', end_time: '2026-05-02T09:45:00' };
+      const events = [event];
+      mockWorkspace({ daily_preferences: [rest], events });
+      renderScheduleForm();
+      fireEvent.click(await screen.findByRole('button', { name: '提前到今天 09:00–09:45' }));
+      const dialog = await screen.findByRole('dialog');
+      if (reason === 'fixed') event.is_flexible = false;
+      else events.push({ id: 54, title: '临时会议', status: 'pending', source_type: 'custom',
+        start_time: '2026-05-01T09:10:00', end_time: '2026-05-01T10:00:00' });
+      fireEvent.click(within(dialog).getByRole('button', { name: '确认改期' }));
+      await screen.findByText(/空档已变化/);
       expect(writes()).toHaveLength(0);
     });
 
@@ -267,7 +522,17 @@ describe('ScheduleForm', () => {
       fireEvent.click(await screen.findByRole('button', { name: '移至 09:00–09:25' }));
       await screen.findByRole('button', { name: '完成' });
       expect(writes().map(([url]) => url)).toEqual(['/schedules/events/55']);
-      expect(screen.getByRole('button', { name: '专注' })).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByRole('button', { name: '现在' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    it('offers today before moving a missed event to tomorrow after work', async () => {
+      vi.setSystemTime(new Date('2026-05-01T20:10:00'));
+      mockWorkspace({ tasks: [], events: [{ id: 55, status: 'pending', title: '取件', source_type: 'custom',
+        start_time: '2026-05-01T08:00:00', end_time: '2026-05-01T08:25:00' }] });
+      renderScheduleForm(true);
+      expect(await screen.findByRole('button', { name: '移至 20:10–20:35' })).toBeVisible();
+      expect(screen.queryByText('找次日空档')).not.toBeInTheDocument();
+      expect(writes()).toHaveLength(0);
     });
 
     it('previews the earliest remaining habit and discloses how many would be added', async () => {
@@ -363,13 +628,12 @@ describe('ScheduleForm', () => {
     it.each([
       { daily_preferences: [{ ...rest, date_overrides: { '2026-05-01': { max_daily_hours: 0, start_time: '09:00', end_time: '16:00' } } }] },
       { daily_preferences: [rest], tasks: [{ ...task, defer_until: '2026-05-02T10:00:00' }] },
-      { daily_preferences: [rest], habits: [{ id: 4, repeat_days: ['Fri'], start_time: '09:00', end_time: '09:45' }] },
       { daily_preferences: [rest], tasks: [{ ...task, start_date: '2026-05-02' }] },
     ])('does not squeeze a session into a protected time (%s)', async (input) => {
       mockWorkspace(input);
       renderScheduleForm();
       await screen.findByRole('button', { name: '查看那天的安排' });
-      expect(screen.queryByText(/先做 15/)).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /现在就做|只安排这一件/ })).not.toBeInTheDocument();
       expect(writes()).toHaveLength(0);
     });
 
@@ -384,7 +648,7 @@ describe('ScheduleForm', () => {
     });
   });
 
-  it('prioritizes one actionable suggestion and one upcoming appointment, keeping the rest behind named views', async () => {
+  it('shows only the current step in Now and a chronological, collapsed timeline in All Day', async () => {
     const tasks = [{ id: 1, title: '整理需求', kind: 'task', estimated_hours: 1, project_id: 6,
       project_name: '迭代计划', end_date: '2026-05-01' }];
     const events = ['第一次评审', '第二次评审'].map((title, index) => ({
@@ -400,17 +664,23 @@ describe('ScheduleForm', () => {
     });
     renderScheduleForm();
     await screen.findByRole('heading', { name: '整理需求' });
-    expect(screen.getByText('第一次评审')).toBeInTheDocument();
+    expect(screen.queryByText('第一次评审')).not.toBeInTheDocument();
     expect(screen.queryByText('第二次评审')).not.toBeInTheDocument();
     expect(screen.queryByRole('form')).not.toBeInTheDocument();
     expect(screen.queryByRole('region', { name: '弹性计划' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /删除|固定|调整工作量/ })).not.toBeInTheDocument();
     expect(screen.getAllByRole('button', { name: '完成' })).toHaveLength(1);
-    fireEvent.click(screen.getByText('第一次评审'));
+    fireEvent.click(screen.getByRole('button', { name: '全天' }));
+    const timeline = within(screen.getByRole('list', { name: '当天安排' }));
+    expect(timeline.getAllByRole('button').map((item) => item.getAttribute('aria-label')))
+      .toEqual(['查看「整理需求」', '查看「第一次评审」', '查看「第二次评审」']);
+    expect(timeline.getAllByRole('listitem')[0]).toHaveAttribute('aria-current', 'time');
+    expect(screen.queryByRole('button', { name: '完成' })).not.toBeInTheDocument();
+    fireEvent.click(timeline.getByText('第一次评审'));
     expect(screen.getByRole('button', { name: '全天' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getAllByRole('button', { name: /^删除/ })).toHaveLength(1);
     expect(screen.getByText('第二次评审')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '专注' }));
+    fireEvent.click(screen.getByRole('button', { name: '现在' }));
     expect(screen.queryByText('第二次评审')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '规划' }));
     expect(screen.getByRole('button', { name: '调整工作量' })).toBeInTheDocument();
@@ -464,6 +734,9 @@ describe('ScheduleForm', () => {
     apiRequest.mockImplementation(async (url) => ({ data: url.startsWith('/schedules/daily/') ? [event] : null }));
     renderScheduleForm();
     fireEvent.click(screen.getByRole('button', { name: '全天' }));
+    const historic = await screen.findByRole('button', { name: '查看「分段任务」' });
+    expect(screen.queryByText(/实际 30 分钟/)).not.toBeInTheDocument();
+    fireEvent.click(historic);
     await screen.findByText(/实际 30 分钟/);
     expect(screen.queryByText(/续排|计时/)).not.toBeInTheDocument();
   });
@@ -502,14 +775,14 @@ describe('ScheduleForm', () => {
     fireEvent.click(screen.getByText('一周安排与项目进度'));
     fireEvent.click(choices.getByRole('radio', { name: /今天完成「店铺」/ }));
     expect(screen.getByRole('button', { name: '5月1日 1 小时' })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '专注' }));
+    fireEvent.click(screen.getByRole('button', { name: '现在' }));
     expect(screen.getByRole('heading', { name: '校对数字' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '规划' }));
     fireEvent.click(screen.getByRole('radio', { name: /今天完成「月报」/ }));
     expect(screen.getByText('预计今天 17:00 完成')).toBeInTheDocument();
     expect(window.localStorage.length).toBe(0);
     fireEvent.click(screen.getByRole('button', { name: '按这条走' }));
-    expect(screen.getByRole('button', { name: '专注' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '现在' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByText('09:00–12:00')).toBeInTheDocument();
     expect(screen.queryByText('改商品图')).not.toBeInTheDocument();
     first.unmount();

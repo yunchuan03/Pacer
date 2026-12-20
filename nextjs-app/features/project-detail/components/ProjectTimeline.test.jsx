@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { getPlanningInputs } from '@/services/scheduleApi';
-import { saveDayChoice } from '@/features/schedule-planning/utils/planningPreference';
+import { saveDayChange, saveDayChoice } from '@/features/schedule-planning/utils/planningPreference';
 import ProjectTimeline from './ProjectTimeline';
 
 vi.mock('@/services/scheduleApi', () => ({ getPlanningInputs: vi.fn() }));
@@ -26,6 +26,12 @@ it('uses the same daily selection and completion estimate as the schedule, inclu
   expect(screen.getAllByRole('link')).toHaveLength(1);
   expect(screen.getByRole('link')).toHaveTextContent('6h');
   first.unmount();
+  saveDayChange({ date: day, value: { pause: 'pause' } });
+  const paused = render(<ProjectTimeline project={project} />);
+  await screen.findByText(/预计12月25日 12:00 完成/);
+  expect(screen.getAllByRole('link')[0]).toHaveAttribute('href', '/schedule?date=2026-12-24');
+  paused.unmount();
+  saveDayChange({ date: day });
   saveDayChoice(day, { tasks: [] });
   render(<ProjectTimeline project={project} />);
   await screen.findByText(/预计12月25日 12:00 完成/);

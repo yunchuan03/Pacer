@@ -5,9 +5,9 @@ import Link from 'next/link';
 import { PanelSection } from '@/components/layout/PanelSection';
 import { format } from 'date-fns';
 import { getPlanningInputs } from '@/services/scheduleApi';
-import { readDayChoice } from '@/features/schedule-planning/utils/planningPreference';
+import { readDayChange, readDayChoice } from '@/features/schedule-planning/utils/planningPreference';
 import { finishTime } from '@/features/schedule-planning/utils/taskForecast';
-import { buildRollingPlan } from '@/features/schedule-planning/utils/rollingPlan';
+import { adjustedPlan } from '@/features/schedule-planning/utils/dayChange';
 
 const formatDate = (dateString) => {
   if (!dateString) return '未设置';
@@ -28,11 +28,11 @@ const ProjectTimeline = ({ project }) => {
     const loadTimeline = async () => {
       setLoading(true);
       const now = new Date();
-      const { data, error } = await getPlanningInputs(format(now, 'yyyy-MM-dd'));
+      const day = format(now, 'yyyy-MM-dd');
+      const { data, error } = await getPlanningInputs(day);
       if (!active) return;
-      const { tasks, route } = readDayChoice(format(now, 'yyyy-MM-dd'));
       const plan = !error && data?.tasks && data.auto_schedule_enabled !== false
-        ? buildRollingPlan(data, now, now, tasks, route) : null;
+        ? adjustedPlan(data, now, now, readDayChoice(day), readDayChange(day, now).value) : null;
       const current = plan?.projects.find((item) => item.id === projectId);
       setForecast(current ? { ...current, expected: current.finish ? finishTime(current.finish, now) : null } : null);
       const hours = (value) => +(value / 60).toFixed(2);

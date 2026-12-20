@@ -12,7 +12,7 @@ import { getProjects, updateProjectStatus, expandProjectPhase } from '@/services
 import { createTask } from '@/services/taskService';
 import { nextStep, projectSuggestions } from '../utils/nextStep';
 import { duration, finishTime } from '../utils/taskForecast';
-import { findOpenSlot } from '../utils/scheduleSlots';
+import { findConflict, findOpenSlot } from '../utils/scheduleSlots';
 import { getEventDurationMs } from '../utils/scheduleEventUtils';
 import ScheduleQuickAdd from './ScheduleQuickAdd';
 
@@ -106,7 +106,7 @@ function ProjectPrompt({ schedule, disabled, onFocus, finished, recentProject, c
   );
 }
 
-export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, onDateChange, onFocus, onFollow, onRoutes, quickAdd }) {
+export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, onDateChange, onFocus, onFollow, onRoutes, onStart, quickAdd }) {
   const { planning, busy, currentDate, events, preference } = schedule;
   const plan = planning?.plan;
   const disabled = busy || planning?.refreshing;
@@ -115,10 +115,35 @@ export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, o
   const [preview, setPreview] = useState(null);
   if (schedule.loadFailed) return <Prompt title="暂时读不到今天的日程" action="重新加载" onClick={schedule.retryDay} />;
   if (!plan && (planning?.refreshing || !planning?.error)) return <p role="status">正在查找合适的安排…</p>;
+  if (plan?.change?.pause) {
+    const paused = plan.change.pause === 'pause';
+    return <Prompt title={paused ? '先忙你的' : '今天就到这儿'} detail={paused ? '回来后会按剩下的时间重新排。' : '没做完的事会在之后的空档里重排。'}
+      action={agenda.open.length ? null : paused ? '从现在继续' : '撤销收工'} disabled={disabled}
+      onClick={() => paused ? planning.adjust({ type: 'resume' }) : planning.undoChange()} />;
+  }
+  if (plan?.change?.one) {
+    const one = plan.change.one;
+    const row = plan.forecasts.get(one.key);
+    if (!one.finished && row && !row.blocked && !row.reservation && +plan.now >= one.to
+      && (!row.task.defer_until || +new Date(row.task.defer_until) <= one.from)
+      && !findConflict(plan.inputs.events, one.from, one.to)) {
+      const block = { ...one, start: one.from, end: one.to, task: row.task };
+      return <Prompt label="刚才这一件 · 还没记为完成" title={row.task.title}
+        action={row.remaining > one.minutes ? '整项已完成' : '已经完成'}
+        disabled={disabled} onClick={() => schedule.handleStatusToggle(null, { block })}>
+        <Button type="button" variant="ghost" className="min-h-12" disabled={disabled}
+          onClick={() => planning.finishOne(one.key)}>留到下次</Button>
+      </Prompt>;
+    }
+    return <Prompt title={one.finished || !row ? '这次就到这里' : '这段时间已经没有合适的空档'}
+      detail="今天不再追加任务。" />;
+  }
   if (missed) {
-    const slot = plan ? findOpenSlot({ date: currentDate, events, preference, now: plan.now,
-      minutes: getEventDurationMs(missed) / 60000, exceptId: missed.id, workday: plan.day })
-      : agenda.issues.get(missed.id).slot;
+    const minutes = getEventDurationMs(missed) / 60000;
+    const regular = plan ? findOpenSlot({ date: currentDate, events, preference, now: plan.now,
+      minutes, exceptId: missed.id, workday: plan.day }) : agenda.issues.get(missed.id).slot;
+    const gap = !regular && plan?.day.voluntaryWindows.find(([from, to]) => to - from >= minutes * 60000);
+    const slot = gap ? { start: new Date(gap[0]), end: new Date(gap[0] + minutes * 60000) } : regular;
     return (
       <Prompt label="已过计划时间" title={missed.title} action={slot ? '移至 ' + range(slot) : '找次日空档'}
         onClick={() => schedule.handleReschedule(missed, slot)} disabled={disabled}>
@@ -149,20 +174,34 @@ export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, o
       </Prompt>
     );
   }
+  if (step.type === 'voluntary') {
+    const { task, slot, one } = step;
+    const now = one.from - plan.now <= 60000;
+    const outcome = one.whole ? '预计 ' + clock(slot.end) + ' 完成' : '先做 ' + duration(one.minutes);
+    return <Prompt label={(now ? '现在有空' : '今天 ' + range(slot)) + ' · ' + outcome}
+      title={task.title} detail={task.project_name} action={now ? '现在就做' : '只安排这一件'}
+      disabled={disabled} onClick={() => onStart({ type: 'single', offer: one })} />;
+  }
   const completed = agenda.completed.length > 0;
   const reason = completed ? '今天的安排已完成' : plan.day.rest ? '今天休息' : plan.route ? '这条路线今天告一段落' : '接下来';
   const accept = async (task, slot) => {
     if (await schedule.acceptSuggestion(task, slot)) onFocus();
   };
+  if (step.type === 'advance') {
+    const { task, event, slot } = step;
+    const original = new Date(event.start_time);
+    return <Prompt label={'原定' + finishTime(original, plan.now)} title={task.title} detail={task.project_name}
+      action={'提前到今天 ' + range(slot)} disabled={disabled} onClick={() => schedule.advanceEvent(event, task.title, slot)}>
+      <Button type="button" variant="ghost" className="min-h-12" disabled={disabled}
+        onClick={() => onDateChange(original)}>查看原安排</Button>
+    </Prompt>;
+  }
   if (step.type === 'future') {
-    const { next, slot } = step;
+    const { next } = step;
     const when = finishTime(next.start, plan.now) + '–' + clock(next.end);
     return (
       <Prompt label={reason + ' · ' + when} title={next.task.title} detail={next.task.project_name}
-        action="查看那天的安排" disabled={disabled} onClick={() => onDateChange(new Date(next.start))}>
-        {slot && !completed ? <Button type="button" variant="ghost" className="min-h-12" disabled={disabled}
-          onClick={() => accept(next.task, slot)}>今天 {clock(slot.start)} 先做 15 分钟</Button> : null}
-      </Prompt>
+        action="查看那天的安排" disabled={disabled} onClick={() => onDateChange(new Date(next.start))} />
     );
   }
   if (step.type === 'manual') return (

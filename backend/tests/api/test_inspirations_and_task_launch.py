@@ -184,13 +184,18 @@ def test_task_app_link_follows_task_into_schedule(workspace):
     assert client.put(route, json={}).status_code == 422
     assert client.put(route, json=launch_link).json() == launch_link
     assert client.get("/projects/5/tasks").json()["tasks"][0]["launch_link"] == launch_link
+    snapshot = "/schedules/planning?from_date=2026-12-01"
+    assert client.get(snapshot).json()["tasks"][0]["launch_link"] == launch_link
+    assert client.get(snapshot, headers={"X-User-Id": "2"}).json()["tasks"] == []
 
     event = client.post("/schedules/events", json={
         "user_id": 1, "title": "记笔记", "source_type": "task", "source_id": 6,
+        "is_flexible": True,
         "start_time": "2026-12-01T09:00:00", "end_time": "2026-12-01T10:00:00",
     })
     assert event.status_code == 200
     assert event.json()["launch_link"] == launch_link
+    assert client.get(snapshot).json()["events"][0]["is_flexible"] is True
     assert client.put(route, json={"url": "obsidian://daily"}).status_code == 200
     events = client.get("/schedules/daily/2026-12-01").json()
     assert events[0]["launch_link"]["url"] == "obsidian://daily"

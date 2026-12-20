@@ -11,6 +11,7 @@ import LoadingSpinner from '@/components/ui/LoadingSpinner';
 import { useUserPreferencesV2 } from '../hooks/useUserPreferencesV2';
 import useForegroundSync from '@/hooks/useForegroundSync';
 import DayBudgetEditor from '@/features/schedule-planning/components/DayBudgetEditor';
+import ScheduleAgentSettings from '@/features/schedule-planning/components/ScheduleAgentSettings';
 
 const weekDays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
 const breakTypes = [
@@ -369,18 +370,20 @@ const UserPreferencesSettings = () => {
         </div>
       </section>
 
+      {preferences.auto_schedule_enabled ? <ScheduleAgentSettings /> : null}
       <section className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-display text-lg font-semibold tracking-tight text-ink">每日工作与休息安排</h2>
+          <h2 className="font-display text-lg font-semibold tracking-tight text-ink">平时的作息</h2>
           <Button type="button" variant="secondary" size="sm" className="min-h-11"
             disabled={!preferences.daily_preferences.some((item) => item.is_workday)}
             onClick={() => setBudgetDay(budgetDay === 0 ? null : 0)}>统一设置工作日</Button>
         </div>
-        <p className="text-xs leading-5 text-ink-body">可以只定每天做多久和最早、最晚时间。临时变动可直接在日程里单独改一天。</p>
+        <p className="text-sm leading-6 text-ink-body">平时按这个节奏排。{preferences.auto_schedule_enabled ? '临时有事，去日程点「计划有变」就好。' : ''}</p>
         {budgetDay === 0 ? <DayBudgetEditor weekly preference={preferences.daily_preferences.find((item) => item.is_workday)}
           disabled={isSaving[0]} onSave={(budget) => saveBudget(0, budget)}
           onReset={() => saveBudget(0, null)} onCancel={() => setBudgetDay(null)} /> : null}
-        <div className="border-t border-rule">
+        <details className="border-t border-rule">
+          <summary className="min-h-12 cursor-pointer py-3 text-sm font-medium text-ink">按星期微调作息和休息时间</summary>
           {preferences.daily_preferences.map((dayPref) => {
             const dayKey = dayPref.day_of_week;
             const isExpanded = Boolean(expandedDays[dayKey]);
@@ -674,7 +677,7 @@ const UserPreferencesSettings = () => {
               </div>
             );
           })}
-        </div>
+        </details>
       </section>
     </div>
   );

@@ -11,7 +11,11 @@ export function focusQueue(agenda, plan, now) {
   const current = entries.find(({ event, start, end }) => event && start <= +now && end > +now);
   const upcoming = entries.filter((item) => item.end > +now)
     .sort((left, right) => left.start - right.start);
-  const focus = current || upcoming[0];
-  const next = upcoming.find((item) => item !== focus && item.start > +now);
-  return { focus, next };
+  if (current) return current;
+  const focus = upcoming[0];
+  // A later appointment should not hide a real gap before it.
+  const offer = plan?.offer?.one;
+  if (focus?.event && offer && offer.from - now <= 60000 && offer.to <= focus.start
+    && !agenda.open.some((event) => agenda.issues.get(event.id)?.overdue)) return null;
+  return focus;
 }

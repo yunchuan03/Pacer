@@ -4,6 +4,8 @@ import { ORGANIZE_RECENT_PROMPT, organizeRecentInspirations, runInspirationAssis
 import { DeviceModel } from './deviceModel';
 import { createDeviceRequest } from './localApi';
 import { emptyWorkspace } from './workspace';
+import { runScheduleAgent } from '@/features/schedule-planning/utils/scheduleAgent';
+import { getPlanningInputs } from '@/services/scheduleApi';
 
 vi.mock('./deviceModel', () => ({ DeviceModel: { read: vi.fn(), complete: vi.fn() } }));
 
@@ -103,4 +105,40 @@ it('rejects edits to unqueried records', async () => {
   await runInspirationAssistant(message('请整理灵感'), complete);
   expect(JSON.parse(complete.mock.calls[1][0].messages.at(-1).content)).toHaveProperty('error');
   expect(workspace.inspirations[0].summary).toBeNull();
+});
+
+it('uses actual device project progress and recent completions to replan without writing to the workspace', async () => {
+  const { workspace } = mountWorkspace();
+  workspace.projects.push({ id: 3, name: '论文', status: 'in_progress' });
+  workspace.tasks.push({ id: 8, project_id: 3, status: 'completed', title: '旧任务' },
+    { id: 9, project_id: 3, status: 'pending', title: '整理图表', estimated_hours: 1 });
+  workspace.events.push({ id: 11, source_type: 'task', source_id: 8, status: 'completed',
+    title: '私密标题', start_time: '2026-12-15T16:00:00', end_time: '2026-12-15T16:30:00' });
+  const original = JSON.stringify(workspace);
+  const input = (await getPlanningInputs('2026-12-16')).data;
+  DeviceModel.complete.mockResolvedValueOnce(result({ content: JSON.stringify({
+    action: 'simulate', routes: [{ steps: [{ key: 'task:9', minutes: 30 }] }],
+  }) })).mockResolvedValueOnce(result({ content: '{"action":"choose","option":1,"reason":"先整理图表"}' }));
+  const { change } = await runScheduleAgent({ input, now: new Date('2026-12-16T09:00:00'),
+    settings: { enabled: true, recall: true, preference: '早上写论文' } });
+  const state = JSON.parse(DeviceModel.complete.mock.lastCall[0].messages[1].content);
+  expect(state.projects[0].progress).toEqual({ completed: 1, total: 2 });
+  expect(state.history.completedByPlannedPeriod.afternoon).toBe(1);
+  expect(JSON.stringify(state)).not.toContain('私密标题');
+  expect(change.agent.reason).toBe('先整理图表');
+  expect(JSON.stringify(workspace)).toBe(original);
+});
+
+it('runs schedule agent turns with the Android model and no workspace write tools', async () => {
+  const transaction = vi.fn();
+  const api = createDeviceRequest(transaction);
+  const send = () => api('/ai-assist/schedule-agent', { method: 'POST', body: JSON.stringify({
+    state: JSON.stringify({ projects: [{ id: 1, name: '论文' }], instruction: '先做更紧急的' }),
+  }) });
+  DeviceModel.complete.mockResolvedValueOnce(result({ content: '{"action":"inspect","projectId":1}' }))
+    .mockResolvedValueOnce(result({ content: 'not JSON' }));
+  expect(await send()).toEqual({ data: { action: 'inspect', projectId: 1 }, error: null });
+  expect(DeviceModel.complete.mock.calls[0][0].tools).toEqual([]);
+  expect((await send()).error).toContain('保留原安排');
+  expect(transaction).not.toHaveBeenCalled();
 });

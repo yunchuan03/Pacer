@@ -3,6 +3,8 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { format } from 'date-fns';
 import { getDeviceEndpoints, setDeviceEndpoints } from '@/services/deviceEndpoints';
 import { createDeviceRequest } from './localApi';
+import { adjustedPlan, changeForToday } from '@/features/schedule-planning/utils/dayChange';
+import { voluntaryStep } from '@/features/schedule-planning/utils/nextStep';
 import {
   clearBinding, getBinding, getDeviceConflicts, mergeSyncResponse, resolveDeviceConflict,
   saveBinding, startDeviceSync, triggerDeviceSyncNow,
@@ -17,6 +19,84 @@ const resetWorkspace = () => transactWorkspace(
 );
 
 beforeEach(resetWorkspace);
+
+it('starts a linked subtask after hours offline, records progress and leaves tomorrow intact', async () => {
+  const api = createDeviceRequest();
+  const day = '2026-12-14';
+  const now = new Date(day + 'T20:07:00');
+  const inspect = async () => (await api('/schedules/planning', { params: { from_date: day } })).data;
+  const launch = { url: 'https://example.com/draft' };
+  const tomorrow = { id: 14, title: '明天交稿', status: 'pending', source_type: 'task', source_id: 12,
+    start_time: '2026-12-15T09:00:00', end_time: '2026-12-15T09:30:00', is_flexible: false };
+  await transactWorkspace((db) => {
+    db.projects.push({ id: 3, name: '写作', status: 'in_progress' });
+    db.tasks.push({ id: 11, project_id: 3, title: '校对', launch_link: launch, status: 'pending' },
+      { id: 12, project_id: 3, title: '明天交稿', status: 'pending' });
+    db.subtasks.push({ id: 13, task_id: 11, title: '读摘要', estimated_hours: 1, status: 'pending' });
+    db.events.push(tomorrow);
+  }, { write: true, trackChanges: false });
+  const before = await inspect();
+  const offer = voluntaryStep(adjustedPlan(before, now, now));
+  expect(offer.task.launch_link).toEqual(launch);
+  expect(offer.one).toMatchObject({ key: 'subtask:13', from: +now, minutes: 30 });
+  const change = changeForToday(before, now, null, null, { type: 'single', offer: offer.one });
+  expect(adjustedPlan(before, now, now, null, change).days[0].blocks).toHaveLength(1);
+  expect((await inspect()).events).toEqual([tomorrow]);
+  const saved = await api('/schedules/progress', { method: 'POST', body: JSON.stringify({
+    action: 'remaining', source_type: 'subtask', source_id: 13, remaining_minutes: 25,
+    start_time: day + 'T20:07:00', end_time: day + 'T20:37:00',
+  }) });
+  expect(saved.error).toBeNull();
+  const after = await inspect();
+  expect(after.tasks.find((task) => task.id === 13).remaining_minutes).toBe(25);
+  expect(after.events).toEqual([tomorrow]);
+  expect(after.daily_preferences).toEqual(before.daily_preferences);
+});
+
+it('lets a weekend step complete locally without generating a workday or changing the template', async () => {
+  const api = createDeviceRequest();
+  const day = '2026-12-20';
+  const now = new Date(day + 'T09:00:00');
+  const inspect = async () => (await api('/schedules/planning', { params: { from_date: day } })).data;
+  await transactWorkspace((db) => {
+    db.projects.push({ id: 3, name: '写作', status: 'in_progress' });
+    db.tasks.push(...[11, 12].map((id) => ({ id, project_id: 3, title: '校对第' + id + '章', estimated_hours: 0.5, status: 'pending' })));
+  }, { write: true, trackChanges: false });
+  const before = await inspect();
+  const change = changeForToday(before, now, null, null, { type: 'single' });
+  const today = (source) => adjustedPlan(source, now, now, null, change).days[0];
+  const [block] = today(before).blocks;
+  expect((await inspect()).events).toEqual([]);
+  const saved = await api('/schedules/progress', { method: 'POST', body: JSON.stringify({
+    action: 'complete', source_type: 'task', source_id: block.task.id,
+    start_time: day + 'T09:00:00', end_time: day + 'T09:30:00',
+  }) });
+  expect(saved.error).toBeNull();
+  const after = await inspect();
+  expect(after.tasks).toHaveLength(1);
+  expect(today(after).blocks).toHaveLength(0);
+  expect(after.daily_preferences).toEqual(before.daily_preferences);
+  expect(after.events.map((row) => row.status)).toEqual(['completed']);
+});
+
+it('rechecks a temporary absence when confirming a block and rejects time outside the regular day', async () => {
+  const api = createDeviceRequest();
+  const day = '2026-12-14';
+  const now = new Date(day + 'T09:00:00');
+  await transactWorkspace((db) => {
+    db.projects.push({ id: 3, name: '写作', status: 'in_progress', end_date: day });
+    db.tasks.push({ id: 11, project_id: 3, title: '校对', estimated_hours: 1, status: 'pending' });
+  }, { write: true, trackChanges: false });
+  const input = (await api('/schedules/planning', { params: { from_date: day } })).data;
+  const change = changeForToday(input, now, null, null, { type: 'away', period: '上午' });
+  const fix = (start, end, today_change) => api('/schedules/placements', { method: 'POST', body: JSON.stringify({
+    schedule_date: day, not_before: day + 'T09:00:00', today_change,
+    blocks: [{ source_id: 11, source_type: 'task', start_time: day + 'T' + start, end_time: day + 'T' + end }],
+  }) });
+  expect((await fix('09:00:00', '10:00:00', change)).error).toBeTruthy();
+  expect((await fix('19:00:00', '20:00:00', { window: [+new Date(day + 'T19:00:00'), +new Date(day + 'T20:00:00')] })).error).toBeTruthy();
+  expect((await fix('14:00:00', '15:00:00', change)).error).toBeNull();
+});
 
 it('replans from explicit remaining work offline and fixes the first segment atomically without changing the weekly template', async () => {
   const api = createDeviceRequest();

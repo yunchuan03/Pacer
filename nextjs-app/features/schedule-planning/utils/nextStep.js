@@ -1,15 +1,61 @@
+import { isSameDay } from 'date-fns';
 import { findOpenSlot, taskMinutes } from './scheduleSlots';
+import { pickSingleStep } from './taskForecast';
 
 const priority = { urgent: 4, high: 3, medium: 2, low: 1 };
 const byDeadline = (a, b) => (a.end_date || '9999').localeCompare(b.end_date || '9999')
   || (priority[b.priority] || 2) - (priority[a.priority] || 2);
 const key = (task) => task.kind + ':' + task.id;
+const byOrder = (a, b) => byDeadline(a, b)
+  || (a.phase_order || 0) - (b.phase_order || 0) || (a.parent_order || 0) - (b.parent_order || 0)
+  || (a.order || 0) - (b.order || 0);
+const eligible = (task, day) => !task.blocking_tasks?.length
+  && (!task.start_date || task.start_date <= day.key);
+const available = (task, day, reserved) => !reserved.has(key(task)) && eligible(task, day);
+
+// A previously booked task may move only as a whole, after confirmation.
+// Unmarked bookings from older clients are treated as fixed.
+export function advanceProposal(inputs, day, event) {
+  if (!event?.is_flexible || event.status !== 'pending' || event.started || event.actual_start_time
+    || event.work_log?.elapsed_seconds || isSameDay(new Date(event.start_time), day.date)) return null;
+  const task = inputs.tasks.find((row) => row.kind === event.source_type && row.id === event.source_id);
+  if (!task || !eligible(task, day)) return null;
+  const length = +new Date(event.end_time) - new Date(event.start_time);
+  const after = task.defer_until ? +new Date(task.defer_until) : 0;
+  for (const [from, to] of day.voluntaryWindows) {
+    const start = Math.ceil(Math.max(from, after) / 60000) * 60000;
+    if (length > 0 && start + length <= to && start < +new Date(event.start_time)) {
+      return { task, event, slot: { start: new Date(start), end: new Date(start + length) } };
+    }
+  }
+  return null;
+}
+
+// Tomorrow's first task may be fixed or not yet released. Search all work
+// the user can actually do today, within any destination they chose.
+export function voluntaryStep({ inputs, days, todayTasks, route, change }) {
+  const day = days[0];
+  if (!day.voluntaryWindows.length || day.blocks.length || todayTasks?.length === 0) return null;
+  const reserved = new Set(inputs.events.filter((event) => ['pending', 'in_progress'].includes(event.status))
+    .map((event) => event.source_type + ':' + event.source_id));
+  const chosen = todayTasks && new Map(todayTasks.map((row) => [row.key, row.minutes]));
+  const rows = inputs.tasks.filter((task) => available(task, day, reserved)
+    && (!chosen || chosen.has(key(task)))
+    && (!route || (route.ids.includes(task.project_id) && (!route.phaseId || task.phase_id === route.phaseId)))
+    && (!change?.priority || change.priority === task.project_id))
+    .sort(byOrder).map((task) => ({ task, key: key(task), limit: chosen?.get(key(task)),
+      remaining: taskMinutes(task.estimated_hours || inputs.default_task_duration, task.remaining_minutes) }));
+  const one = pickSingleStep(rows, day.voluntaryWindows);
+  return one ? { one, task: rows.find((row) => row.key === one.key).task,
+    slot: { start: new Date(one.from), end: new Date(one.to) } } : null;
+}
 
 // Only consulted when the focus queue is empty. Preview an existing route
 // without changing today's saved destination or adding calendar entries.
 export function nextStep(plan) {
   const { inputs, day, days, now, enabled, todayTasks } = plan;
   if (enabled && todayTasks?.length === 0) return { type: 'clear' };
+  if (enabled && plan.offer && plan.offer.one.from - now <= 60000) return { type: 'voluntary', ...plan.offer };
   if (enabled && !day.rest && day.pendingHabit && !plan.firstBlocks.size) return { type: 'habits' };
   if (enabled && plan.choices.some((row) => !row.fixed)) {
     const routes = plan.compareRoutes().filter((option) => option.week[0].blocks.some((block) => !block.reservation));
@@ -32,12 +78,7 @@ export function nextStep(plan) {
   const upcoming = days.slice(1).find((item) => item.blocks.length)?.blocks[0];
   if (upcoming && (!next || upcoming.start < next.start)) next = upcoming;
 
-  const available = (task) => !reserved.has(key(task)) && !task.blocking_tasks?.length
-    && (!task.start_date || task.start_date <= day.key);
-  const released = (task, start) => !task.defer_until || +new Date(task.defer_until) <= +start;
-  const candidates = inputs.tasks.filter(available).sort((a, b) => byDeadline(a, b)
-    || (a.phase_order || 0) - (b.phase_order || 0) || (a.parent_order || 0) - (b.parent_order || 0)
-    || (a.order || 0) - (b.order || 0));
+  const candidates = inputs.tasks.filter((task) => available(task, day, reserved)).sort(byOrder);
 
   // With automation off, only offer a single, explicit placement. Use the
   // same free windows (including habit reservations) as the full planner.
@@ -48,18 +89,19 @@ export function nextStep(plan) {
         minutes: taskMinutes(task.estimated_hours || inputs.default_task_duration, task.remaining_minutes),
         after: task.defer_until ? new Date(task.defer_until) : undefined,
       });
-      if (slot && released(task, slot.start)) return { type: 'manual', task, slot };
+      if (slot && (!task.defer_until || +new Date(task.defer_until) <= +slot.start)) return { type: 'manual', task, slot };
     }
   }
-  if (next) {
-    const slot = day.optionalSlot && !plan.route && !todayTasks && available(next.task)
-      && released(next.task, day.optionalSlot.start) ? day.optionalSlot : null;
-    return { type: 'future', next, slot };
+  if (plan.offer) return { type: enabled ? 'voluntary' : 'manual', ...plan.offer };
+  if (next && !todayTasks && !plan.route && !plan.change?.priority && day.voluntaryWindows.length) {
+    const movable = inputs.events.filter((event) => event.is_flexible && +new Date(event.start_time) > +now)
+      .sort((a, b) => new Date(a.start_time) - new Date(b.start_time));
+    for (const event of movable) {
+      const proposal = advanceProposal(inputs, day, event);
+      if (proposal) return { type: 'advance', ...proposal };
+    }
   }
-  if (!enabled && day.optionalSlot) {
-    const task = candidates.find((item) => released(item, day.optionalSlot.start));
-    if (task) return { type: 'manual', task, slot: day.optionalSlot };
-  }
+  if (next) return { type: 'future', next };
   const blocked = inputs.tasks.find((task) => task.blocking_tasks?.length);
   if (blocked) return { type: 'blocked', task: blocked };
   if (inputs.tasks.length) return { type: 'waiting', task: candidates[0] || inputs.tasks[0] };

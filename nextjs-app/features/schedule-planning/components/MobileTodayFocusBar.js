@@ -1,9 +1,8 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { FiChevronRight } from 'react-icons/fi';
 import { TaskLaunchActions } from '@/components/tasks/TaskLaunchLink';
-import { finishTime } from '../utils/taskForecast';
+import { duration, finishTime } from '../utils/taskForecast';
 import { focusQueue } from '../utils/focusQueue';
 import { buildDayAgenda } from '../utils/dayAgenda';
 import { toTimeInputValue } from '../utils/scheduleEventUtils';
@@ -32,11 +31,29 @@ function ActiveRoute({ plan, focus, onRoutes }) {
   );
 }
 
+function GoalConflict({ options, now, onPrioritize, disabled, onDismiss }) {
+  return (
+    <div className="mx-auto max-w-md py-10 text-center">
+      <h2 className="mb-4 font-display text-xl font-semibold">两个目标只能按时完成一个，先保哪个？</h2>
+      {options.map(({ project, cost }) => (
+        <button key={project.id} type="button" disabled={disabled}
+          className="block w-full border-b border-rule px-2 py-4 text-left hover:bg-paper-muted"
+          onClick={() => onPrioritize({ type: 'priority', id: project.id })}>
+          <span className="block break-words font-medium">先保「{project.name}」 · 预计{finishTime(project.finish, now)} 完成</span>
+          <span className="mt-1 block break-words text-sm text-ink-body">「{cost.name}」截止前还差 {duration(cost.shortfall)}</span>
+        </button>
+      ))}
+      <button type="button" onClick={onDismiss} className="mt-2 min-h-12 px-4 text-sm text-ink-body">先按原建议</button>
+    </div>
+  );
+}
+
 export default function MobileTodayFocusBar({
   events = [], currentDate, agenda, onStatusToggle, onCreateCustomEvent,
-  isEventMutating, forceVisible = false, plan, now = currentDate || new Date(), onReveal, emptyState, onIssues, onRoutes, disabled,
+  isEventMutating, forceVisible = false, plan, now = currentDate || new Date(), emptyState, onIssues, onRoutes, onPrioritize, disabled,
 }) {
   const [visible, setVisible] = useState(forceVisible);
+  const [dismissed, setDismissed] = useState(null);
   useEffect(() => {
     if (forceVisible || !window.matchMedia) return;
     const query = window.matchMedia('(max-width: 1023px)');
@@ -47,17 +64,25 @@ export default function MobileTodayFocusBar({
   }, [forceVisible]);
 
   const day = agenda || buildDayAgenda(events, currentDate, now);
-  const { focus, next } = focusQueue(day, plan, now);
+  const focus = focusQueue(day, plan, now);
   const event = focus?.event;
+  const launchLink = event?.launch_link ?? focus?.block?.task.launch_link;
   if (!visible) return null;
   const busy = disabled || (event && isEventMutating?.(event.id));
-  const label = focus?.start <= +now ? '现在' : focus?.block && focus.start - now < 5 * 60000 ? '现在可做' : '下一件';
+  const label = focus?.start <= +now || (focus?.block && focus.start - now < 5 * 60000) ? '现在可做' : '下一件';
   const issues = day.issues.size;
   const clock = (item) => toTimeInputValue(item.start) + '–' + toTimeInputValue(item.end);
+  const conflictKey = plan?.conflict && plan.day.key + '/' + plan.conflict.map(({ project }) => project.id).join('/');
+  const destination = focus?.block && !plan.route && !plan.change?.one &&
+    plan.projects?.find((item) => item.id === focus.block.task.project_id);
+  if (focus?.block && conflictKey && dismissed !== conflictKey && onPrioritize) {
+    return <GoalConflict options={plan.conflict} now={now} onPrioritize={onPrioritize} disabled={busy}
+      onDismiss={() => setDismissed(conflictKey)} />;
+  }
 
   return (
-    <section aria-label="当前专注" className="mx-auto w-full max-w-2xl">
-      {focus && plan?.route && onRoutes ? <ActiveRoute plan={plan} focus={focus} onRoutes={onRoutes} /> : null}
+    <section aria-label="当前一步" className="mx-auto w-full max-w-2xl">
+      {focus && plan?.route && !plan.change?.pause && onRoutes ? <ActiveRoute plan={plan} focus={focus} onRoutes={onRoutes} /> : null}
       <div className="flex min-h-[min(48dvh,26rem)] flex-col items-center justify-center gap-5 py-12 text-center sm:gap-6 sm:py-16">
         {focus ? (
           <>
@@ -71,21 +96,18 @@ export default function MobileTodayFocusBar({
             <h2 className="max-w-full break-words font-display text-[clamp(1.65rem,4vw,2.5rem)] font-semibold leading-snug tracking-tight text-ink">
               {focus.title}
             </h2>
-            {event?.launch_link ? <TaskLaunchActions link={event.launch_link} /> : null}
+            {destination?.name && destination.finish && !destination.hasOutline ? (
+              <p className="max-w-full break-words text-sm text-ink-body">
+                {destination.name} · 预计{finishTime(destination.finish, now)} 完成
+              </p>
+            ) : null}
+            {launchLink ? <TaskLaunchActions link={launchLink} /> : null}
             <ScheduleTaskWorkActions key={focus.block?.key ?? event?.id} focus event={event} block={focus.block}
               plan={plan}
               disabled={busy} onStatusToggle={onStatusToggle} />
           </>
         ) : emptyState}
       </div>
-      {!plan?.route && next && onReveal ? (
-        <button type="button" onClick={() => onReveal(next)} className="flex min-h-16 w-full items-center gap-3 border-t border-rule py-4 text-left text-sm text-ink-body hover:text-ink">
-          <span className="shrink-0 text-xs text-ink-muted">接下来</span>
-          <span className="shrink-0 tabular-nums">{toTimeInputValue(next.start)}</span>
-          <span className="min-w-0 flex-1 truncate">{next.title}</span>
-          <FiChevronRight aria-hidden="true" className="shrink-0" />
-        </button>
-      ) : null}
       {issues && (focus || issues > 1) && onIssues ? (
         <button type="button" onClick={onIssues} className="min-h-11 text-xs text-ink-body underline-offset-4 hover:underline">{issues} 项待调整</button>
       ) : null}

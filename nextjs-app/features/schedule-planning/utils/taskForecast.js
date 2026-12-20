@@ -41,3 +41,19 @@ export function changeTodayTasks(rows, key, minutes) {
     return target > 0 ? [{ key: row.key, minutes: target }] : [];
   });
 }
+
+// Pick one continuous step. A partial step must leave a schedulable remainder.
+export function pickSingleStep(rows, windows, capacity = 30, light = false) {
+  for (const [from, to] of windows) {
+    const options = rows.flatMap(({ task, key, remaining, limit = Infinity }) => {
+      const start = Math.max(from, task.defer_until ? +new Date(task.defer_until) : 0);
+      const at = Math.ceil(start / 60000) * 60000;
+      const room = Math.min(30, capacity, limit, Math.floor((to - at) / 60000));
+      const minutes = remaining <= room ? remaining : Math.min(room, remaining - 15);
+      return minutes >= 15 ? [{ key, minutes, from: at, to: at + minutes * 60000, whole: minutes === remaining }] : [];
+    });
+    options.sort((a, b) => a.from - b.from || Number(b.whole) - Number(a.whole) || (light ? a.minutes - b.minutes : 0));
+    if (options.length) return options[0];
+  }
+  return null;
+}

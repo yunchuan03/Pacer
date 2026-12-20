@@ -90,7 +90,7 @@ function PlanBlocks({ plan, onFix, locked, picking }) {
   const items = expanded ? day.blocks : day.blocks.slice(0, 2);
   return (
     <div className="text-xs text-ink-body">
-      <p className="pb-1 pt-0.5 leading-5">{plan.protectedDeadline ? '为赶上截止日，部分任务已提前。' : ''}固定当天安排时，每项任务先排一段。</p>
+      {!plan.change?.window && !plan.change?.one ? <p className="pb-1 pt-0.5 leading-5">{plan.protectedDeadline ? '为赶上截止日，部分任务已提前。' : ''}固定当天安排时，每项任务先排一段。</p> : null}
       <ul className="divide-y divide-rule">
         {items.map((block) => {
           const { task } = block;
@@ -109,7 +109,7 @@ function PlanBlocks({ plan, onFix, locked, picking }) {
                   {task.end_date ? <span className="whitespace-nowrap"> · {task.end_date.slice(5).replace('-', '/')} 截止</span> : null}
                 </div>
               </div>
-              {canFix ? <div className="ml-auto flex gap-1">
+              {plan.change?.window || plan.change?.one ? null : canFix ? <div className="ml-auto flex gap-1">
                 <Button type="button" disabled={locked} size="sm" variant="secondary" className="min-h-11 px-2.5"
                   aria-label={'固定「' + task.title + '」'} onClick={() => onFix(block)}>固定</Button>
               </div> : <span className="ml-auto">{block.reservation?.to <= +plan.now ? '请先调整原日程' : '前一段结束后可固定'}</span>}
@@ -127,7 +127,7 @@ function PlanBlocks({ plan, onFix, locked, picking }) {
 
 export default function RollingPlan({
   planning, disabled, onBudgetChange, onDateChange, onFix, onRelease, onFollow,
-  initialProject, onViewDay, onSchedule, emptyState, children,
+  initialProject, onViewDay, onSchedule, collapseManual, children,
 }) {
   const [editing, setEditing] = useState(false);
   const [showSlots, setShowSlots] = useState(false);
@@ -171,7 +171,7 @@ export default function RollingPlan({
   const navigating = routes.length > 0;
   const picking = rows.length > 0;
   const manual = !navigating || customizing;
-  const suggest = emptyState && !picking && !day.blocks.length;
+  const folded = collapseManual && !picking && !day.blocks.length && (day.rest || !enabled);
   const custom = Boolean(day.weekly?.date_overrides?.[day.key]);
   const locked = disabled || planning.refreshing;
   const selected = routes.find((option) => option.key === preview) || routes.find((option) => option.preferred)
@@ -230,7 +230,7 @@ export default function RollingPlan({
         {day.blocks.length && (!picking || showSlots) ? (
           <PlanBlocks plan={plan} onFix={onFix} locked={locked} picking={picking} />
         ) : null}
-        {suggest ? emptyState : !picking && !day.blocks.length ? (
+        {!picking && !day.blocks.length ? (
           <p className="pb-2 text-xs leading-5 text-ink-body">
             {!enabled ? '智能安排已关闭，可在每日偏好中开启。' : day.rest ? '这天保留给休息，需要工作时可单独调整。'
               : !plan.projects.length ? '有进行中的项目任务后，会按截止日分配每天的工作量。'
@@ -238,11 +238,11 @@ export default function RollingPlan({
               : plan.projects.some((project) => project.blocked) ? '有任务在等待前置任务完成，详情见项目进度。' : '这天没有额外的项目任务。'}
           </p>
         ) : null}
-        {suggest && (day.rest || !enabled) ? <button type="button" aria-expanded={showSlots}
+        {folded ? <button type="button" aria-expanded={showSlots}
           className="flex min-h-12 w-full items-center justify-between border-t border-rule text-sm text-ink-body"
           onClick={() => setShowSlots(!showSlots)}>手动安排<FiChevronDown aria-hidden="true" className={cn(showSlots && 'rotate-180')} />
         </button> : null}
-        {!suggest || (showSlots && (day.rest || !enabled)) ? <div className="pb-2">{children}</div> : null}
+        {!folded || showSlots ? <div className="pb-2">{children}</div> : null}
       </> : null}
       {!picking ? week : null}
       {plan.projects.length ? (

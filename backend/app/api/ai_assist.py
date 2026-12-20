@@ -9,10 +9,25 @@ from app.services.ai_assist_service import (
     AIAssistEditRequest,
     AIAssistEditResponse,
     AIAssistService,
+    ScheduleAgentTurn,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai-assist", tags=["AI Assist"])
+
+
+@router.post("/schedule-agent")
+def schedule_agent_turn(
+    payload: ScheduleAgentTurn,
+    user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+) -> dict:
+    try:
+        return AIAssistService(db).schedule_turn(user_id, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="AI 暂不可用，已保留本地排程。") from exc
 
 
 @router.post("/edit", response_model=AIAssistEditResponse)

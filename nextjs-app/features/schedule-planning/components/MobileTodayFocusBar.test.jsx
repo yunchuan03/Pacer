@@ -38,7 +38,7 @@ describe('MobileTodayFocusBar', () => {
       />
     );
 
-    expect(screen.getByText('现在')).toBeInTheDocument();
+    expect(screen.getByText('现在可做')).toBeInTheDocument();
     expect(screen.getByText('完成 API 联调')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '完成' }));
     expect(onStatusToggle).toHaveBeenCalledWith(activeEvent, expect.objectContaining({ action: 'complete' }));

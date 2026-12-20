@@ -12,6 +12,7 @@ import StatusBadge from '@/components/ui/StatusBadge';
 import { Button } from '@/components/ui/button';
 import MobileEventEditorSheet from '@/features/mobile/components/MobileEventEditorSheet';
 import ScheduleTaskWorkActions from './ScheduleTaskWorkActions';
+import ScheduleWorkRecords from './ScheduleWorkRecords';
 import { ScheduleIssue } from './AgendaControls';
 import { cn } from '@/utils/cn';
 
@@ -223,6 +224,7 @@ export default function ScheduleEventCard({
         </div>
       </div>
       <ScheduleIssue event={event} issue={issue} onReschedule={onReschedule} disabled={disabled} />
+      {onCollapse && event.work_log ? <ScheduleWorkRecords events={[event]} /> : null}
       {editing ? (
         <MobileEventEditorSheet
           event={event}

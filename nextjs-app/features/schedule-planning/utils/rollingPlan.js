@@ -1,6 +1,7 @@
 import { addDays, differenceInCalendarDays, format, startOfDay } from 'date-fns';
 import { buildDateWithTime, getDayOfWeek, parseScheduleDateParam } from './scheduleEventUtils';
 import { freeIntervals, preferenceForDate, roundUpToFiveMinutes } from './scheduleSlots';
+import { todayChoices } from './taskForecast';
 
 const MINUTE = 60000;
 const MIN_BLOCK = 15;
@@ -30,16 +31,26 @@ function readWork(events, now) {
   return work;
 }
 
-function makeDay(date, weekly, events, habits, now) {
+function makeDay(date, weekly, events, habits, now, change) {
   const key = keyOf(date);
   const weekday = getDayOfWeek(date);
   const preference = preferenceForDate(weekly, date);
   const window = (slot) => [+buildDateWithTime(date, slot.start_time), +buildDateWithTime(date, slot.end_time)];
-  const rest = preference?.is_workday === false || preference?.max_daily_hours === 0;
+  const regularRest = preference?.is_workday === false || preference?.max_daily_hours === 0;
+  const rest = Boolean(change?.pause || (regularRest && !change?.window));
   const limit = rest ? 0 : Math.round((preference?.max_daily_hours ?? 8) * 60);
-  const earliest = +roundUpToFiveMinutes(now);
-  const windows = (preference?.work_slots?.length ? preference.work_slots : defaultWindows).map(window);
+  // An explicitly chosen single step stays put while its window is open.
+  // Automatic suggestions still move forward with the clock.
+  const one = change?.one;
+  const earliest = one && one.from <= +now && +now < one.to ? one.from
+    : change?.window ? Math.ceil(+now / MINUTE) * MINUTE : +roundUpToFiveMinutes(now);
+  // A temporary window is already an explicit offer of free time. It can open
+  // a day off, but never opens breaks, habits or confirmed calendar entries.
+  const windows = change?.window ? [change.window] :
+    (preference?.work_slots?.length ? preference.work_slots : defaultWindows).map(window);
   const busy = (preference?.break_slots ?? []).map(window);
+  if (change?.away) busy.push(...change.away);
+  if (change?.agent?.away) busy.push(...change.agent.away);
   const tomorrow = +addDays(date, 1);
   const placedHabits = new Set();
   let fixed = 0;
@@ -68,17 +79,20 @@ function makeDay(date, weekly, events, habits, now) {
     busy.push(slot);
   }
   const free = freeIntervals(windows, busy)
-    .map(([start, end]) => [Math.max(earliest, Math.ceil(start / MINUTE) * MINUTE), end])
+    .map(([start, end]) => [Math.max(earliest, Math.ceil(start / MINUTE) * MINUTE, change?.one?.from ?? 0),
+      Math.min(end, change?.one?.to ?? Infinity)])
     .filter(([start, end]) => minutes(start, end) >= MIN_BLOCK);
-  const available = Math.min(Math.max(0, limit - fixed), free.reduce((sum, [start, end]) => sum + minutes(start, end), 0));
-  // An opt-in short session may be offered on a regular day off. Never count it
-  // as capacity or override an explicit decision to keep this date free.
-  const end = earliest + MIN_BLOCK * MINUTE;
-  const optionalSlot = rest && !weekly?.date_overrides?.[key] && earliest >= +date && end <= tomorrow
-    && !busy.some(([from, to]) => from < end && to > earliest)
-    ? { start: new Date(earliest), end: new Date(end) } : null;
+  const capacity = (regularRest || one) && change?.window ? minutes(...change.window) : Math.max(0, limit - fixed);
+  const available = rest ? 0 : Math.min(capacity, change?.one?.minutes ?? Infinity,
+    free.reduce((sum, [start, end]) => sum + minutes(start, end), 0));
+  // Free time outside the usual routine is only for an explicit, one-off start.
+  // Keep it out of the automatic budget, forecasts and future days.
+  const voluntaryWindows = +date <= +now && +now < tomorrow && !weekly?.date_overrides?.[key]
+    && !change?.pause && !change?.window && !one && !change?.agent
+    ? freeIntervals([[Math.ceil(+now / MINUTE) * MINUTE, tomorrow]], busy)
+    : [];
   upcomingHabits.sort((a, b) => a.start - b.start);
-  return { key, date, weekly, preference, rest, pendingHabit: upcomingHabits.length > 0, upcomingHabits, optionalSlot,
+  return { key, date, weekly, preference, rest, pendingHabit: upcomingHabits.length > 0, upcomingHabits, voluntaryWindows,
     free, openWindows: free.map((range) => [...range]), fixed, available, planned: 0, blocks: [] };
 }
 
@@ -233,7 +247,7 @@ function allocate(project, days, early) {
 
 // An explicit checklist controls only today's flexible time. Bookings, breaks and
 // deferrals are already excluded from the available windows, including on reload.
-function placeSelection(day, projects, selection, forecasts) {
+function placeSelection(day, projects, selection, forecasts, ordered = false) {
   const candidates = new Map();
   for (const project of projects) {
     if (project.start && project.start > day.key) continue;
@@ -250,7 +264,10 @@ function placeSelection(day, projects, selection, forecasts) {
     // just to absorb a final piece that is too small to schedule on its own.
     if (left < item.remaining) left = Math.min(left, item.remaining - MIN_BLOCK);
     if (left < MIN_BLOCK) continue;
-    if (left === item.remaining && left <= 90 && place(day, project, item, left, true)) continue;
+    // A proposed route has an explicit order. Use the next eligible gap, so
+    // that a later step cannot jump ahead of a longer first step.
+    if (ordered) item.earliest = Math.max(item.earliest, day.blocks.at(-1)?.end || 0);
+    if (!ordered && left === item.remaining && left <= 90 && place(day, project, item, left, true)) continue;
     let used;
     while ((used = place(day, project, item, left))) left -= used;
   }
@@ -324,15 +341,16 @@ function allocatePlan(input, now, selected, todayTasks, route, early) {
   }, Math.max(28, offset(selected) + 7));
   const days = Array.from({ length: Math.min(MAX_DAYS, daysWanted) }, (_, index) => {
     const date = addDays(today, index);
-    return makeDay(date, weekly.get(getDayOfWeek(date)), events, input.habits || [], now);
+    return makeDay(date, weekly.get(getDayOfWeek(date)), events, input.habits || [], now, index === 0 ? input.todayChange : null);
   });
   const start = days[0].key;
   const horizon = days.at(-1).key;
   // A missed deadline must not push still-achievable commitments past their deadlines.
   const dueRank = (project) => !project.due ? 2 : project.due < start ? 1 : 0;
   projects.sort((a, b) => dueRank(a) - dueRank(b));
-  if (todayTasks) placeSelection(days[0], projects, todayTasks, forecasts);
+  if (todayTasks) placeSelection(days[0], projects, todayTasks, forecasts, Boolean(input.todayChange?.agent));
   else if (route && route.kind !== 'pace') placeRoute(days[0], projects, route);
+  else if (!route && input.todayChange?.priority) placeRoute(days[0], projects, { ids: [input.todayChange.priority] });
   const fromTomorrow = days.slice(1);
   const paced = route?.kind === 'pace' ? new Set(route.ids) : null;
   const flexibleDays = (project) => todayTasks || (route && !paced?.has(project.id)) ? fromTomorrow : days;
@@ -359,7 +377,7 @@ function allocatePlan(input, now, selected, todayTasks, route, early) {
   return { days, projects, horizon, remainingByTask, forecasts, todayTasks, route, now };
 }
 
-export function buildRollingPlan(input, now = new Date(), selected = now, todayTasks = null, route = null) {
+function planWithDeadlines(input, now, selected, todayTasks, route) {
   const proposed = allocatePlan(input, now, selected, todayTasks, route, false);
   const due = proposed.projects.filter((project) => project.due >= proposed.days[0].key);
   if (!due.some((project) => project.shortfall)) return proposed;
@@ -373,4 +391,23 @@ export function buildRollingPlan(input, now = new Date(), selected = now, todayT
     return { ...earlier, protectedDeadline: true };
   }
   return proposed;
+}
+
+export function worsensDeadline(original, proposed) {
+  const today = original.days[0].key;
+  const shortfalls = new Map(original.projects.map((p) => [p.id, p.shortfall]));
+  return proposed.projects.some((p) => p.due >= today && p.shortfall > shortfalls.get(p.id));
+}
+
+export function buildRollingPlan(input, now = new Date(), selected = now, todayTasks = null, route = null) {
+  const plan = planWithDeadlines(input, now, selected, todayTasks, route);
+  const day = plan.days[0];
+  if (todayTasks || route || input.todayChange?.priority || day.planned || day.available < MIN_BLOCK) return plan;
+  // Keeping a task whole on a later day can leave a useful gap empty today.
+  // Offer a first step directly if it doesn't jeopardize another deadline.
+  const next = todayChoices(plan).find((row) => !row.fixed);
+  if (!next) return plan;
+  const todayChange = { ...input.todayChange, priority: next.task.project_id };
+  const alternative = planWithDeadlines({ ...input, todayChange }, now, selected, null, null);
+  return alternative.days[0].planned && !worsensDeadline(plan, alternative) ? alternative : plan;
 }

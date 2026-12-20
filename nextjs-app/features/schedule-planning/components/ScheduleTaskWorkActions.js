@@ -14,6 +14,7 @@ export default function ScheduleTaskWorkActions({ event, block, plan, disabled, 
     ? deferProposal(plan.inputs, plan, event, block, plan.now) : null, [plan, event, block]);
   const [minutes, setMinutes] = useState('');
   const linked = block || (event?.source_id && (isTaskEvent(event) || isSubtaskEvent(event)));
+  const partial = block && plan?.forecasts?.get(block.key)?.remaining > block.minutes;
   const act = async (action, remaining) => {
     const saved = await onStatusToggle(event, { block, action, minutes: remaining, ...(action === 'defer' && deferSlot ? { deferSlot } : {}) });
     if (saved !== false) {
@@ -45,7 +46,7 @@ export default function ScheduleTaskWorkActions({ event, block, plan, disabled, 
   return (
     <div className={focus ? 'flex flex-col items-center gap-1' : 'flex flex-wrap items-center gap-1'}>
       <Button type="button" disabled={disabled} className={focus ? 'min-h-12 min-w-40 rounded-full px-8 text-base' : 'min-h-11 px-3'}
-        onClick={() => act('complete')}><FiCheck aria-hidden="true" />完成</Button>
+        onClick={() => act('complete')}><FiCheck aria-hidden="true" />{partial ? '整项完成' : '完成'}</Button>
       <div className="flex items-center gap-1">
         <Button type="button" variant="ghost" className="min-h-11 px-2.5 text-sm text-ink-body" disabled={disabled}
           onClick={() => act('defer')}>{deferSlot ? '推至' + finishTime(deferSlot.start, plan.now) : '稍后处理'}</Button>

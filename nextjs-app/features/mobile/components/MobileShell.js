@@ -39,7 +39,7 @@ const ignoreCloudWrites = () => () => {};
 
 function resolveHeaderMeta(pathname, appName) {
   if (pathname === '/m' || pathname === '/m/') {
-    return { title: appName, subtitle: '今日专注', desktopHref: '/schedule', backHref: null };
+    return { title: appName, subtitle: '今日安排', desktopHref: '/schedule', backHref: null };
   }
   if (pathname === '/m/triage' || pathname.startsWith('/m/triage/')) {
     return { title: 'AI 助手', subtitle: '对话、整理与立项', desktopHref: '/create?mode=triage', backHref: null };

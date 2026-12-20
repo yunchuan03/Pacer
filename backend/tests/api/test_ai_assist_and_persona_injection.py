@@ -29,6 +29,50 @@ def _make_memory_db():
     return db
 
 
+def test_schedule_agent_only_returns_planning_actions_and_respects_memory_consent(monkeypatch):
+    db = _make_memory_db()
+    app.dependency_overrides[get_db] = lambda: db
+    monkeypatch.setattr("app.config.settings.access_passcode", None)
+    monkeypatch.setattr("app.services.llm_config_resolver.settings.openai_api_key", "test-only")
+    mock_client = MagicMock()
+    monkeypatch.setattr("app.services.ai_assist_service.get_shared_openai_client", lambda **_: mock_client)
+    create = mock_client.chat.completions.create
+    message = SimpleNamespace(content='{"action":"inspect","projectId":2}')
+    create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    client = TestClient(app)
+    payload = {
+        "state": '{"tools":{"inspect":"inspect"},"projects":[{"id":2}]}',
+        "notes": "私密日程",
+    }
+    try:
+        def request():
+            return client.post("/ai-assist/schedule-agent", headers={"X-User-Id": "1"}, json=payload)
+
+        persona = MagicMock(return_value="上午写论文")
+        monkeypatch.setattr("app.services.ai_assist_service.AIAssistService._load_persona_block", persona)
+        assert request().json() == {"action": "inspect", "projectId": 2}
+        persona.assert_not_called()
+        payload["use_profile"] = True
+        assert request().status_code == 200
+        persona.assert_called_once_with(1)
+        assert "上午写论文" in create.call_args.kwargs["messages"][1]["content"]
+        assert "tools" not in create.call_args.kwargs
+        assert "私密日程" not in str(create.call_args.kwargs)
+        for reply in ['{"action":"delete"}', '{"id":true}', 'not JSON']:
+            message.content = reply
+            assert request().status_code == 400
+        create.side_effect = RuntimeError("private provider detail")
+        response = request()
+        assert response.status_code == 502
+        assert "private provider detail" not in response.text
+        payload["state"] = "a" * 32001
+        assert request().status_code == 422
+        assert create.call_count == 6
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        db.close()
+
+
 def test_user_persona_api_and_ai_assist_injects_persona(monkeypatch):
     db = _make_memory_db()
 

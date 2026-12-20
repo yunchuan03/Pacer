@@ -1,6 +1,6 @@
 {
-  "latest_version": "1.4.0",
-  "latest_version_code": 9,
-  "download_url": "https://github.com/yunchuan03/Pacer/releases/download/v1.4.0/pacer-android-1.4.0.apk",
-  "release_notes": "打开日程就能看到下一步建议，从项目直接预览今日路线。今天时间不够，可先做一段或选下次完整空档。推迟前看到具体时间，之后可以撤销。手机立项后能直接写第一步，速记可识别时间并确认加入日程，模型配置失败后保留原文。"
+  "latest_version": "1.5.0",
+  "latest_version_code": 10,
+  "download_url": "https://github.com/yunchuan03/Pacer/releases/download/v1.5.0/pacer-android-1.5.0.apk",
+  "release_notes": "「现在」只看眼前这一步，「全天」查看时间线，「规划」选择路线。下班后或周末有空，也能点「现在就做」。临时有事可用「计划有变」调整今天，固定安排保持不变。可选开启 AI 日程助理，离线时仍可本地排程。"
 }
