@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { setDeviceWorkspaceTransport } from '@/services/http';
+import { requestTaskSteps } from '@/services/aiAssistService';
 import { ORGANIZE_RECENT_PROMPT, organizeRecentInspirations, runInspirationAssistant } from './deviceInspirationAssistant';
 import { DeviceModel } from './deviceModel';
 import { createDeviceRequest } from './localApi';
@@ -127,6 +128,30 @@ it('uses actual device project progress and recent completions to replan without
   expect(JSON.stringify(state)).not.toContain('私密标题');
   expect(change.agent.reason).toBe('先整理图表');
   expect(JSON.stringify(workspace)).toBe(original);
+});
+
+it('asks the Android model for just the displayed step without sending workspace data or write tools', async () => {
+  const transaction = vi.fn();
+  setDeviceWorkspaceTransport(createDeviceRequest(transaction));
+  const task = { title: '写周报', description: '总结两件事', project_name: '工作', launch_link: 'private' };
+  DeviceModel.complete.mockResolvedValueOnce(result({ content: '```json\n{"steps":["查看记录","补充结果"]}\n```' }))
+    .mockResolvedValueOnce(result({ content: '{"steps":["打开本周日历","按日期查看"]}' }))
+    .mockResolvedValueOnce(result({ content: '{"steps":["打开日历","打开日历"]}' }))
+    .mockResolvedValueOnce(result({ content: 'not JSON' }))
+    .mockRejectedValueOnce(new Error('请先在「设置 → 模型配置」填写 API Key'));
+  const steps = await requestTaskSteps(task);
+  expect(steps).toEqual(['查看记录', '补充结果']);
+  await expect(requestTaskSteps(task, steps[0])).resolves.toEqual(['打开本周日历', '按日期查看']);
+  const [first, followup] = DeviceModel.complete.mock.calls.map(([call]) => call);
+  expect(first.tools).toEqual([]);
+  expect(followup.tools).toEqual([]);
+  expect(JSON.parse(first.messages[1].content)).toEqual({ title: task.title, description: task.description, project_name: task.project_name });
+  expect(JSON.parse(followup.messages[1].content)).toEqual({ step: '查看记录' });
+  expect(followup.messages[0].content).not.toBe(first.messages[0].content);
+  await expect(requestTaskSteps(task)).rejects.toThrow('重试');
+  await expect(requestTaskSteps(task)).rejects.toThrow('重试');
+  await expect(requestTaskSteps(task)).rejects.toThrow('模型配置');
+  expect(transaction).not.toHaveBeenCalled();
 });
 
 it('runs schedule agent turns with the Android model and no workspace write tools', async () => {

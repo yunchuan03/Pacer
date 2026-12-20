@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -27,6 +28,56 @@ def _make_memory_db():
     db = SessionLocal()
     ensure_default_user(db)
     return db
+
+
+def test_step_guide_uses_configured_model_and_only_refines_the_selected_step(monkeypatch):
+    db = _make_memory_db()
+    app.dependency_overrides[get_db] = lambda: db
+    monkeypatch.setattr("app.config.settings.access_passcode", None)
+    monkeypatch.setattr("app.config.settings.openai_api_key", "test-only")
+    monkeypatch.setattr("app.config.settings.openai_model", "test-model")
+    factory = MagicMock()
+    monkeypatch.setattr("app.services.ai_assist_service.get_shared_openai_client", factory)
+    create = factory.return_value.with_options.return_value.chat.completions.create
+    message = SimpleNamespace(content='```json\n{"steps":["  找到原句  ","写感受"],"action":"delete"}\n```')
+    create.return_value = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    client = TestClient(app)
+
+    def request(body):
+        return client.post("/ai-assist/task-steps", headers={"X-User-Id": "1"}, json=body)
+
+    try:
+        task = {"title": "读书笔记", "description": "摘一句话，再写感受", "project_name": "读书会"}
+        assert request(task).json() == {"steps": ["找到原句", "写感受"]}
+        assert factory.call_args.kwargs["api_key"] == "test-only"
+        factory.return_value.with_options.assert_called_once_with(max_retries=0)
+        first = create.call_args.kwargs
+        assert first["model"] == "test-model" and "tools" not in first
+        assert json.loads(first["messages"][1]["content"]) == task
+        message.content = '{"steps":["翻到书签页","标出最喜欢的一句"]}'
+        step = {"step": "找到原句"}
+        assert request(step).json()["steps"] == ["翻到书签页", "标出最喜欢的一句"]
+        followup = create.call_args.kwargs["messages"]
+        assert json.loads(followup[1]["content"]) == step
+        assert "写感受" not in str(followup)
+        assert followup[0]["content"] != first["messages"][0]["content"]
+        for invalid in ({"step": " "}, {"step": "字" * 201}, {**task, **step}, {**task, "tools": ["delete"]}):
+            assert request(invalid).status_code == 422
+        assert create.call_count == 2
+        for raw in ('not JSON', '{"steps":["重复","重复"]}', '{"steps":["找到原句","继续"]}',
+                    '{"steps":["1","2","3","4"]}', '{"steps":["文字",{}]}'):
+            message.content = raw
+            assert request(step).status_code == 502
+        create.side_effect = RuntimeError("private provider detail")
+        failed = request({"title": "只有标题"})
+        assert failed.status_code == 502 and "private provider detail" not in failed.text
+        monkeypatch.setattr("app.config.settings.openai_api_key", "")
+        create.reset_mock()
+        assert request(task).status_code == 400
+        create.assert_not_called()
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        db.close()
 
 
 def test_schedule_agent_only_returns_planning_actions_and_respects_memory_consent(monkeypatch):

@@ -13,13 +13,14 @@ import { createTask } from '@/services/taskService';
 import { nextStep, projectSuggestions } from '../utils/nextStep';
 import { duration, finishTime } from '../utils/taskForecast';
 import { findConflict, findOpenSlot } from '../utils/scheduleSlots';
-import { getEventDurationMs } from '../utils/scheduleEventUtils';
+import { getEventDurationMs, taskForEvent } from '../utils/scheduleEventUtils';
+import TaskStepGuide from './TaskStepGuide';
 import ScheduleQuickAdd from './ScheduleQuickAdd';
 
 const clock = (time) => format(time, 'HH:mm');
 const range = (slot) => clock(slot.start) + '–' + clock(slot.end);
 
-function Prompt({ label, title, detail, action, onClick, disabled, children }) {
+function Prompt({ label, title, detail, guide, action, onClick, disabled, children }) {
   return (
     <div className="mx-auto flex w-full max-w-lg flex-col items-center gap-3 py-5 text-center">
       <div className="w-full space-y-2" aria-live="polite">
@@ -27,6 +28,7 @@ function Prompt({ label, title, detail, action, onClick, disabled, children }) {
         <h2 className="break-words font-display text-2xl font-medium leading-snug text-ink sm:text-3xl">{title}</h2>
         {detail ? <p className="break-words text-sm leading-6 text-ink-body">{detail}</p> : null}
       </div>
+      {guide}
       {action ? <Button type="button" disabled={disabled} className="mt-2 min-h-12 rounded-full px-6"
         onClick={onClick}>{action}</Button> : null}
       {children}
@@ -106,11 +108,12 @@ function ProjectPrompt({ schedule, disabled, onFocus, finished, recentProject, c
   );
 }
 
-export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, onDateChange, onFocus, onFollow, onRoutes, onStart, quickAdd }) {
+export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, onDateChange, onFocus, onFollow, onRoutes, onStart, quickAdd, stepGuides }) {
   const { planning, busy, currentDate, events, preference } = schedule;
   const plan = planning?.plan;
   const disabled = busy || planning?.refreshing;
   const missed = agenda.open.find((event) => agenda.issues.get(event.id)?.overdue);
+  const guide = (task) => <TaskStepGuide task={task} day={plan?.day?.key} cache={stepGuides} />;
   const step = useMemo(() => plan && !missed ? nextStep(plan) : null, [plan, missed]);
   const [preview, setPreview] = useState(null);
   if (schedule.loadFailed) return <Prompt title="暂时读不到今天的日程" action="重新加载" onClick={schedule.retryDay} />;
@@ -128,7 +131,7 @@ export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, o
       && (!row.task.defer_until || +new Date(row.task.defer_until) <= one.from)
       && !findConflict(plan.inputs.events, one.from, one.to)) {
       const block = { ...one, start: one.from, end: one.to, task: row.task };
-      return <Prompt label="刚才这一件 · 还没记为完成" title={row.task.title}
+      return <Prompt label="刚才这一件 · 还没记为完成" title={row.task.title} guide={guide(row.task)}
         action={row.remaining > one.minutes ? '整项已完成' : '已经完成'}
         disabled={disabled} onClick={() => schedule.handleStatusToggle(null, { block })}>
         <Button type="button" variant="ghost" className="min-h-12" disabled={disabled}
@@ -145,7 +148,7 @@ export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, o
     const gap = !regular && plan?.day.voluntaryWindows.find(([from, to]) => to - from >= minutes * 60000);
     const slot = gap ? { start: new Date(gap[0]), end: new Date(gap[0] + minutes * 60000) } : regular;
     return (
-      <Prompt label="已过计划时间" title={missed.title} action={slot ? '移至 ' + range(slot) : '找次日空档'}
+      <Prompt label="已过计划时间" title={missed.title} guide={guide(taskForEvent(missed, plan))} action={slot ? '移至 ' + range(slot) : '找次日空档'}
         onClick={() => schedule.handleReschedule(missed, slot)} disabled={disabled}>
         <Button type="button" variant="ghost" disabled={disabled} className="min-h-12"
           onClick={() => schedule.handleStatusToggle(missed)}>已经完成</Button>
@@ -179,7 +182,7 @@ export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, o
     const now = one.from - plan.now <= 60000;
     const outcome = one.whole ? '预计 ' + clock(slot.end) + ' 完成' : '先做 ' + duration(one.minutes);
     return <Prompt label={(now ? '现在有空' : '今天 ' + range(slot)) + ' · ' + outcome}
-      title={task.title} detail={task.project_name} action={now ? '现在就做' : '只安排这一件'}
+      title={task.title} detail={task.project_name} guide={guide(task)} action={now ? '现在就做' : '只安排这一件'}
       disabled={disabled} onClick={() => onStart({ type: 'single', offer: one })} />;
   }
   const completed = agenda.completed.length > 0;
@@ -190,7 +193,7 @@ export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, o
   if (step.type === 'advance') {
     const { task, event, slot } = step;
     const original = new Date(event.start_time);
-    return <Prompt label={'原定' + finishTime(original, plan.now)} title={task.title} detail={task.project_name}
+    return <Prompt label={'原定' + finishTime(original, plan.now)} title={task.title} detail={task.project_name} guide={guide(task)}
       action={'提前到今天 ' + range(slot)} disabled={disabled} onClick={() => schedule.advanceEvent(event, task.title, slot)}>
       <Button type="button" variant="ghost" className="min-h-12" disabled={disabled}
         onClick={() => onDateChange(original)}>查看原安排</Button>
@@ -200,12 +203,12 @@ export default function ScheduleSuggestion({ schedule, agenda, mobile, adding, o
     const { next } = step;
     const when = finishTime(next.start, plan.now) + '–' + clock(next.end);
     return (
-      <Prompt label={reason + ' · ' + when} title={next.task.title} detail={next.task.project_name}
+      <Prompt label={reason + ' · ' + when} title={next.task.title} detail={next.task.project_name} guide={guide(next.task)}
         action="查看那天的安排" disabled={disabled} onClick={() => onDateChange(new Date(next.start))} />
     );
   }
   if (step.type === 'manual') return (
-    <Prompt label={plan.day.rest ? '今天休息 · 可选' : '建议时段'} title={step.task.title}
+    <Prompt label={plan.day.rest ? '今天休息 · 可选' : '建议时段'} title={step.task.title} guide={guide(step.task)}
       detail={[step.task.project_name, duration((step.slot.end - step.slot.start) / 60000)].filter(Boolean).join(' · ')}
       action={'安排在 ' + range(step.slot)} disabled={disabled} onClick={() => accept(step.task, step.slot)} />
   );

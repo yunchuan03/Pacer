@@ -23,6 +23,7 @@ import {
   getSourceTypeLabel,
   isCompletedEvent,
   isInProgressEvent,
+  taskForEvent,
   toTimeInputValue,
 } from '../utils/scheduleEventUtils';
 
@@ -47,6 +48,7 @@ export default function ScheduleEventCard({
   onTimeChange,
 }) {
   const [startTime, setStartTime] = useState(toTimeInputValue(event.start_time));
+  const { description } = taskForEvent(event, plan);
   const [endTime, setEndTime] = useState(toTimeInputValue(event.end_time));
   const [editing, setEditing] = useState(false);
 
@@ -125,8 +127,8 @@ export default function ScheduleEventCard({
             ) : null}
             <TaskLaunchActions link={event.launch_link} />
           </div>
-          {event.description ? (
-            <p className="w-full break-words text-sm leading-6 text-ink-body">{event.description}</p>
+          {description ? (
+            <p className="w-full whitespace-pre-wrap break-words text-sm leading-6 text-ink-body">{description}</p>
           ) : null}
           {!allowTimeEditing && startTime ? <p className="text-sm tabular-nums text-ink-body">{startTime}–{endTime}</p> : null}
           {allowTimeEditing ? (

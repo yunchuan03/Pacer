@@ -5,7 +5,8 @@ import { TaskLaunchActions } from '@/components/tasks/TaskLaunchLink';
 import { duration, finishTime } from '../utils/taskForecast';
 import { focusQueue } from '../utils/focusQueue';
 import { buildDayAgenda } from '../utils/dayAgenda';
-import { toTimeInputValue } from '../utils/scheduleEventUtils';
+import { taskForEvent, toTimeInputValue } from '../utils/scheduleEventUtils';
+import TaskStepGuide from './TaskStepGuide';
 import ScheduleQuickAdd from './ScheduleQuickAdd';
 import ScheduleTaskWorkActions from './ScheduleTaskWorkActions';
 
@@ -49,7 +50,7 @@ function GoalConflict({ options, now, onPrioritize, disabled, onDismiss }) {
 }
 
 export default function MobileTodayFocusBar({
-  events = [], currentDate, agenda, onStatusToggle, onCreateCustomEvent,
+  events = [], currentDate, agenda, onStatusToggle, onCreateCustomEvent, stepGuides,
   isEventMutating, forceVisible = false, plan, now = currentDate || new Date(), emptyState, onIssues, onRoutes, onPrioritize, disabled,
 }) {
   const [visible, setVisible] = useState(forceVisible);
@@ -66,6 +67,7 @@ export default function MobileTodayFocusBar({
   const day = agenda || buildDayAgenda(events, currentDate, now);
   const focus = focusQueue(day, plan, now);
   const event = focus?.event;
+  const task = event ? taskForEvent(event, plan) : focus?.block?.task;
   const launchLink = event?.launch_link ?? focus?.block?.task.launch_link;
   if (!visible) return null;
   const busy = disabled || (event && isEventMutating?.(event.id));
@@ -83,7 +85,7 @@ export default function MobileTodayFocusBar({
   return (
     <section aria-label="当前一步" className="mx-auto w-full max-w-2xl">
       {focus && plan?.route && !plan.change?.pause && onRoutes ? <ActiveRoute plan={plan} focus={focus} onRoutes={onRoutes} /> : null}
-      <div className="flex min-h-[min(48dvh,26rem)] flex-col items-center justify-center gap-5 py-12 text-center sm:gap-6 sm:py-16">
+      <div className="flex min-h-[min(48dvh,26rem)] flex-col items-center justify-center gap-4 py-8 text-center sm:gap-5 sm:py-12">
         {focus ? (
           <>
             <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-sm text-ink-body">
@@ -101,6 +103,7 @@ export default function MobileTodayFocusBar({
                 {destination.name} · 预计{finishTime(destination.finish, now)} 完成
               </p>
             ) : null}
+            <TaskStepGuide task={task} day={plan?.day?.key} cache={stepGuides} />
             {launchLink ? <TaskLaunchActions link={launchLink} /> : null}
             <ScheduleTaskWorkActions key={focus.block?.key ?? event?.id} focus event={event} block={focus.block}
               plan={plan}

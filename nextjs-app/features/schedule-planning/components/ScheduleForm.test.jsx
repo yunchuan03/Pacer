@@ -85,9 +85,10 @@ describe('ScheduleForm', () => {
       estimated_hours: 0.5, end_date: '2026-05-04' };
     const rest = { day_of_week: 5, is_workday: false, max_daily_hours: 0 };
     const writes = () => apiRequest.mock.calls.filter(([, options]) => (options?.method || 'GET') !== 'GET');
-    function mockWorkspace(input = {}, projects = [], { aiError } = {}) {
+    function mockWorkspace(input = {}, projects = [], { aiError, taskSteps } = {}) {
       const snapshot = { tasks: [task], daily_preferences: [], events: [], ...input };
       apiRequest.mockImplementation(async (url, options) => {
+        if (taskSteps && url === '/ai-assist/task-steps') return taskSteps(JSON.parse(options.body));
         if (url === '/schedules/planning') return { data: snapshot };
         if (url.startsWith('/schedules/daily/')) return { data: snapshot.events.filter(
           (event) => event.start_time.startsWith(url.split('/').at(-1))) };
@@ -109,6 +110,74 @@ describe('ScheduleForm', () => {
         return { data: null };
       });
     }
+
+    it('shows the saved description and one step, retaining progress across views without changing the plan', async () => {
+      const description = '对照目录核对封面文字，然后检查图片。';
+      const taskSteps = vi.fn().mockResolvedValueOnce({ data: { steps: ['逐字核对标题', '检查封面图片', '记录修改意见'] } })
+        .mockResolvedValueOnce({ data: { steps: ['放大到原始尺寸', '查看边缘有没有锯齿'] } });
+      mockWorkspace({ tasks: [{ ...task, description }] }, [], { taskSteps });
+      renderScheduleForm(true);
+      const click = (name) => fireEvent.click(screen.getByRole('button', { name }));
+      expect(await screen.findByText(description)).toBeVisible();
+      expect(writes()).toEqual([]);
+      click('AI 细化这一步');
+      expect(await screen.findByText('逐字核对标题')).toBeVisible();
+      expect(taskSteps).toHaveBeenCalledWith({ title: task.title, description, project_name: task.project_name });
+      expect(screen.queryByText('检查封面图片')).toBeNull();
+      click('下一步');
+      expect(screen.getByText('第 2 / 3 步')).toBeVisible();
+      click('再细一点');
+      expect(await screen.findByText('放大到原始尺寸')).toBeVisible();
+      expect(taskSteps).toHaveBeenLastCalledWith({ step: '检查封面图片' });
+      expect(screen.getByText(description)).toBeVisible();
+      click('收起 AI 建议');
+      click('全天');
+      expect(screen.queryByText(description)).toBeNull();
+      click('查看「确认封面」');
+      expect(screen.getByText(description)).toBeVisible();
+      expect(screen.queryByText('再细一点')).toBeNull();
+      click('现在');
+      click('查看上次细化');
+      expect(screen.getByText('检查封面图片')).toBeVisible();
+      expect(screen.getByText('放大到原始尺寸')).toBeVisible();
+      click('收起');
+      click('展开');
+      expect(screen.getByText('查看边缘有没有锯齿')).toBeVisible();
+      click('上一步');
+      expect(screen.getByText('逐字核对标题')).toBeVisible();
+      expect(screen.queryByText('查看边缘有没有锯齿')).toBeNull();
+      click('下一步');
+      click('下一步');
+      click('收起建议');
+      expect(screen.getByRole('button', { name: '完成' })).toBeEnabled();
+      expect(writes().map(([path]) => path)).toEqual(['/ai-assist/task-steps', '/ai-assist/task-steps']);
+    });
+
+    it('looks up the matching subtask description for title-only bookings even when automatic planning is off', async () => {
+      const event = { id: 21, title: task.title, source_type: 'task', resolved_source_type: task.kind, source_id: task.id, status: 'pending',
+        start_time: '2026-05-01T08:55:00', end_time: '2026-05-01T10:30:00' };
+      mockWorkspace({ events: [event], auto_schedule_enabled: false,
+        tasks: [{ ...task, kind: 'task', description: '另一件事' }, { ...task, description: '核对书名和署名' }] });
+      renderScheduleForm();
+      expect(await screen.findByText('核对书名和署名')).toBeVisible();
+      expect(screen.queryByText('另一件事')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '全天' }));
+      fireEvent.click(screen.getByRole('button', { name: '查看「确认封面」' }));
+      expect(screen.getByText('核对书名和署名')).toBeVisible();
+      expect(writes()).toEqual([]);
+    });
+
+    it('keeps guidance for a voluntary step when the user starts it', async () => {
+      const taskSteps = vi.fn().mockResolvedValue({ data: { steps: ['核对标题', '核对署名'] } });
+      mockWorkspace({ daily_preferences: [rest] }, [], { taskSteps });
+      renderScheduleForm(true);
+      fireEvent.click(await screen.findByRole('button', { name: 'AI 帮我想第一步' }));
+      expect(await screen.findByText('核对标题')).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: '现在就做' }));
+      expect(await screen.findByRole('button', { name: '完成' })).toBeEnabled();
+      expect(screen.getByText('核对标题')).toBeVisible();
+      expect(taskSteps).toHaveBeenCalledTimes(1);
+    });
 
     const changeToday = async () => {
       const button = await screen.findByRole('button', { name: '计划有变' });

@@ -9,11 +9,27 @@ from app.services.ai_assist_service import (
     AIAssistEditRequest,
     AIAssistEditResponse,
     AIAssistService,
+    RefineStepRequest,
     ScheduleAgentTurn,
+    TaskStepsRequest,
 )
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/ai-assist", tags=["AI Assist"])
+
+
+@router.post("/task-steps")
+def task_steps(
+    payload: TaskStepsRequest | RefineStepRequest,
+    user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(get_db),
+) -> dict[str, list[str]]:
+    try:
+        return {"steps": AIAssistService(db).task_steps(user_id, payload)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="请在「设置 → AI 模型配置」中检查并启用模型。") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="暂时没拿到可用的步骤，请重试。") from exc
 
 
 @router.post("/schedule-agent")

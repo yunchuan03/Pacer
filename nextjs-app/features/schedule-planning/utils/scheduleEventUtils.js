@@ -84,6 +84,21 @@ export const isInProgressEvent = (event) => String(event?.status || '').toLowerC
 export const getResolvedSourceType = (event) =>
   String(event?.resolved_source_type || event?.source_type || '').toLowerCase();
 
+// Older bookings may only store the title. Task and subtask IDs can overlap.
+export function taskForEvent(event, plan) {
+  const kind = getResolvedSourceType(event);
+  const linked = (kind === 'task' || kind === 'subtask') && plan?.inputs?.tasks?.find(
+    (task) => task.kind === kind && task.id === event.source_id
+  );
+  return {
+    id: linked?.id ?? event.source_id ?? event.id,
+    kind: kind || 'event',
+    title: event.title,
+    description: event.description?.trim() || linked?.description || '',
+    project_name: event.project_name || linked?.project_name || '',
+  };
+}
+
 export const getSourceTypeLabel = (event) => {
   const resolvedType = getResolvedSourceType(event);
   if (resolvedType === 'subtask') return '子任务';

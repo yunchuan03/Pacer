@@ -73,6 +73,7 @@ export default function AgendaList({
             </button>
             {expanded && block ? (
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 text-sm text-ink-body">
+                {block.task.description ? <p className="w-full whitespace-pre-wrap break-words leading-6">{block.task.description}</p> : null}
                 <span className="break-words">{block.task.project_name} · {block.minutes} 分钟</span>
                 {plan.firstBlocks.get(block.key) === block ? (
                   <>

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { format, isToday, startOfDay } from 'date-fns';
 import { zhCN } from 'date-fns/locale';
@@ -75,6 +75,7 @@ export default function ScheduleForm({ mobile = false }) {
   const [notice, setNotice] = useState('');
   const setSidebar = useOptionalLayout()?.setRightSidebarContent;
   const dayKey = format(currentDate, 'yyyy-MM-dd');
+  const stepGuides = useRef(new Map());
   const showFocus = agenda.today;
   const adaptive = showFocus && planning?.plan?.enabled;
   const change = adaptive && planning.plan.change;
@@ -192,7 +193,7 @@ export default function ScheduleForm({ mobile = false }) {
     onCreated: () => { setAdding(false); setFilter('all'); },
   };
   const suggestion = mode === 'focus' ? (
-    <ScheduleSuggestion schedule={schedule} agenda={agenda} mobile={mobile} adding={adding} quickAdd={quickAdd}
+    <ScheduleSuggestion schedule={schedule} agenda={agenda} mobile={mobile} adding={adding} quickAdd={quickAdd} stepGuides={stepGuides}
       onFocus={() => switchView('focus')} onFollow={follow} onRoutes={() => switchView('plan')} onStart={applyChange}
       onDateChange={(date) => { changeDate(date); switchView('day'); }} />
   ) : null;
@@ -269,6 +270,7 @@ export default function ScheduleForm({ mobile = false }) {
 
       {loading ? <LoadingSpinner label="正在加载日程..." className="min-h-[180px]" /> : mode === 'focus' ? (
         <MobileTodayFocusBar forceVisible agenda={agenda} currentDate={currentDate} plan={planning?.plan} now={planning?.plan?.now || now}
+          stepGuides={stepGuides}
           onStatusToggle={schedule.handleStatusToggle} onRoutes={() => switchView('plan')} onPrioritize={applyChange}
           isEventMutating={schedule.isEventMutating}
           disabled={busy || planning?.refreshing}
